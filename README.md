@@ -123,6 +123,19 @@ Both are statistical: they show where time goes, not exact control flow.
 - `xtract-cli/`: the `xtract` command.
 - `firmware/profile-demo/`: test firmware with known answers (3:2:1 time split, 1 kHz SysTick, ITM output), used to check results against hardware.
 
+### Test firmware
+
+The firmware is a separate Cargo workspace with one build alias per board:
+
+```sh
+cd firmware/profile-demo
+cargo f411re    # NUCLEO-F411RE -> target/f411re/thumbv7em-none-eabihf/release/profile-demo
+cargo l031k6    # NUCLEO-L031K6 -> target/l031k6/thumbv6m-none-eabi/release/profile-demo
+cargo h753zi    # NUCLEO-H753ZI -> target/h753zi/thumbv7em-none-eabihf/release/profile-demo
+```
+
+Flash the ELF with any tool, for example `probe-rs download --chip <chip> <elf>` or OpenOCD's `program <elf> verify reset exit`. Then pass the same ELF to xtract's `--elf`.
+
 ## License
 
 MIT
