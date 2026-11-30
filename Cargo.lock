@@ -1468,6 +1468,7 @@ dependencies = [
  "object 0.41.0",
  "probe-rs",
  "rustc-demangle",
+ "serde",
  "serde_json",
  "thiserror",
 ]
@@ -1478,6 +1479,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
+ "serde_json",
  "xtract",
 ]
 

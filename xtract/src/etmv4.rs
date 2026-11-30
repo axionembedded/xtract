@@ -128,7 +128,7 @@ impl Config {
 }
 
 /// An instruction address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct Address {
     pub value: u64,
     /// Instruction set 1 (T32, Thumb). Always set on Cortex-M; IS0 is A32 or A64.
@@ -136,7 +136,7 @@ pub struct Address {
 }
 
 /// How an address packet encoded its address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum AddressKind {
     /// The low `bits` bits replaced those of the current address.
     Short {
@@ -149,7 +149,7 @@ pub enum AddressKind {
 }
 
 /// Execution context from a context or address-with-context packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct Context {
     /// Exception level (0 = unprivileged / thread mode on M-profile, 3 = handler).
     pub el: u8,
@@ -164,7 +164,7 @@ pub struct Context {
 }
 
 /// One conditional key and result from a conditional result format 1 packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CondKeyResult {
     pub key: u32,
     pub result: u8,
@@ -172,7 +172,7 @@ pub struct CondKeyResult {
 }
 
 /// Conditional instruction packets (only with conditional tracing enabled).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum CondInstr {
     /// Format 1: an explicit key.
     Key(u32),
@@ -183,7 +183,7 @@ pub enum CondInstr {
 }
 
 /// Conditional result packets (only with conditional tracing enabled).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum CondResult {
     Format1 {
         first: CondKeyResult,
@@ -215,7 +215,8 @@ pub fn cortex_m_exception(etm_type: u16) -> Option<u16> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", content = "data")]
 pub enum Packet {
     ASync,
     /// Trace info: decode can start here. Fields absent from the packet are 0.

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// DWT_PCSR value when the core is halted or the sample is otherwise invalid.
 pub const PCSR_NOT_SAMPLED: u32 = 0xFFFF_FFFF;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct PcSample {
     pub pc: u32,
     /// Host time since sampling started, when the read completed.

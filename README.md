@@ -109,6 +109,22 @@ Both decoders were checked against Arm's OpenCSD test snapshots:
 - ETMv3: TC2, three Cortex-A7 ETMs, about 19,500 packets with no invalid ones.
 - ETMv4: Cortex-M7 and ARMv8-M SVC traces matched OpenCSD's packet listings exactly, and a Cortex-M33 NMI trace decoded cleanly.
 
+### Exports
+
+| Flag | Commands | Format | Open with |
+|---|---|---|---|
+| `--perfetto out.json` | `sample`, `swo`, `etm` (ITM part) | Chrome trace-event JSON with tracks for exceptions (nested spans), the function each PC sample landed in, ITM port 0 text lines, other ITM port writes, and overflows | [ui.perfetto.dev](https://ui.perfetto.dev), `chrome://tracing` |
+| `--packets out.jsonl` | `swo`, `etm` | One JSON object per decoded packet: `{"stream", "ticks", "seconds", "packet": {"type", "data"}}` for ITM, `{"stream", "index", "packet"}` for ETM | `jq`, pandas, scripts |
+| `--speedscope out.json` | `sample`, `swo` | Time-ordered sampled profile | [speedscope.app](https://www.speedscope.app) |
+| `--folded out.txt` | `sample`, `swo` | Folded stacks (`function count`) | flamegraph.pl, inferno, speedscope |
+| `--save-raw out.bin` | `swo`, `etm` | The bytes as captured (ITM stream, TPIU frames, or trace buffer contents) | xtract `--input`, OpenCSD, orbuculum |
+
+ETM packets carry no time in the current capture setups, so ETM data goes to `--packets` but not onto the Perfetto timeline.
+
+```sh
+jq -c 'select(.packet.type == "Exception")' out.jsonl | head
+```
+
 ### Choosing between `sample` and `swo`
 
 - `sample` works on any Cortex-M with a DWT, including Cortex-M0+. The host polls the PC about 1,700 times a second over an ST-LINK, at irregular intervals.

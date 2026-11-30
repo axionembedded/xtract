@@ -5,6 +5,7 @@ use std::time::Duration;
 use xtract::coresight::ComponentKind;
 use xtract::cortex_m::PcSamplePeriod;
 use xtract::discover::PathStatus;
+use xtract::export::{self, Perfetto};
 use xtract::itm::Timeline;
 use xtract::probe::SwoSettings;
 use xtract::probe::{self, ConnectOptions};
@@ -70,6 +71,9 @@ enum Command {
         /// packet. Bytes before a sync can decode into bogus packets.
         #[arg(long)]
         no_sync_wait: bool,
+        /// Write every decoded packet as JSON lines, with cycle timestamps.
+        #[arg(long)]
+        packets: Option<PathBuf>,
         #[command(flatten)]
         output: ProfileOutput,
     },
@@ -143,6 +147,13 @@ struct EtmArgs {
     /// Number of functions to print.
     #[arg(long, default_value_t = 20)]
     top: usize,
+    /// Write every decoded ETM packet (and ITM packet, with times) as JSON lines.
+    #[arg(long)]
+    packets: Option<PathBuf>,
+    /// Write a Perfetto timeline of the ITM data captured alongside the ETM
+    /// (SWO sink). ETM packets carry no time, so they are not on it.
+    #[arg(long)]
+    perfetto: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -166,9 +177,18 @@ struct ProfileOutput {
     /// Write a speedscope JSON profile (open at https://www.speedscope.app).
     #[arg(long)]
     speedscope: Option<PathBuf>,
+    /// Write a Perfetto timeline (Chrome trace-event JSON; open at
+    /// https://ui.perfetto.dev). With `swo` it also shows exceptions and ITM data.
+    #[arg(long)]
+    perfetto: Option<PathBuf>,
 }
 
 impl ProfileOutput {
+    /// Name for the trace's process in exports: the ELF's file name.
+    fn trace_name(&self) -> String {
+        trace_name(self.elf.as_deref())
+    }
+
     fn symbols(&self) -> Result<Option<SymbolTable>> {
         let Some(path) = &self.elf else {
             return Ok(None);
@@ -202,12 +222,7 @@ impl ProfileOutput {
             eprintln!("Wrote {}", path.display());
         }
         if let Some(path) = &self.speedscope {
-            let name = self
-                .elf
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map_or("xtract".into(), |n| n.to_string_lossy().into_owned());
-            let json = profile::to_speedscope(samples, symbols, &name);
+            let json = profile::to_speedscope(samples, symbols, &self.trace_name());
             std::fs::write(path, json.to_string())?;
             eprintln!(
                 "Wrote {} (open at https://www.speedscope.app)",
@@ -279,6 +294,7 @@ fn main() -> Result<()> {
             save_raw,
             input,
             no_sync_wait,
+            packets,
             output,
         } => {
             let settings = SwoSettings {
@@ -289,9 +305,12 @@ fn main() -> Result<()> {
             };
             let duration = Duration::from_secs_f64(duration);
             let sync_wait = !no_sync_wait;
-            swo(
-                &target, settings, duration, sync_wait, save_raw, input, &output,
-            )
+            let files = SwoFiles {
+                save_raw,
+                input,
+                packets,
+            };
+            swo(&target, settings, duration, sync_wait, files, &output)
         }
         Command::Etm(args) => etm(&args),
     }
@@ -390,7 +409,20 @@ fn sample(target: &TargetArgs, limits: Limits, output: &ProfileOutput) -> Result
         run.rate_hz(),
         run.not_sampled
     );
-    output.report(&run.samples, symbols.as_ref())
+    output.report(&run.samples, symbols.as_ref())?;
+    if let Some(path) = &output.perfetto {
+        let mut perfetto = Perfetto::new(&output.trace_name());
+        perfetto.add_pc_samples(&run.samples, symbols.as_ref(), "PC samples (host-polled)");
+        write_perfetto(path, &perfetto)?;
+    }
+    Ok(())
+}
+
+/// Files the `swo` command reads or writes besides the profile outputs.
+struct SwoFiles {
+    save_raw: Option<PathBuf>,
+    input: Option<PathBuf>,
+    packets: Option<PathBuf>,
 }
 
 fn swo(
@@ -398,10 +430,14 @@ fn swo(
     settings: SwoSettings,
     duration: Duration,
     sync_wait: bool,
-    save_raw: Option<PathBuf>,
-    input: Option<PathBuf>,
+    files: SwoFiles,
     output: &ProfileOutput,
 ) -> Result<()> {
+    let SwoFiles {
+        save_raw,
+        input,
+        packets: packets_file,
+    } = files;
     let symbols = output.symbols()?;
     let raw = match input {
         Some(path) => {
@@ -449,6 +485,19 @@ fn swo(
             report.sleep_samples
         );
         output.report(&report.pc_samples, symbols.as_ref())?;
+    }
+    if let Some(path) = &packets_file {
+        write_packets(path, export::ItmRecord::from_timed(&packets, hz))?;
+    }
+    if let Some(path) = &output.perfetto {
+        let mut perfetto = Perfetto::new(&output.trace_name());
+        perfetto.add_swv(&packets, hz);
+        perfetto.add_pc_samples(
+            &report.pc_samples,
+            symbols.as_ref(),
+            "PC samples (hardware)",
+        );
+        write_perfetto(path, &perfetto)?;
     }
     Ok(())
 }
@@ -553,11 +602,17 @@ fn etm(args: &EtmArgs) -> Result<()> {
         deframe(&captured)?
     };
     let etm_bytes = streams.get(&captured.etm_id).map_or(&[][..], Vec::as_slice);
+    // JSON-lines records, rendered per ETM version and written after the ITM
+    // records are known.
+    let mut etm_lines: Vec<String> = Vec::new();
     let (report, synced, skipped) = match captured.format {
         probe::EtmFormat::V3(config) => {
             let mut decoder = etmv3::Decoder::new(config);
             let mut packets = Vec::new();
             decoder.feed(etm_bytes, &mut packets);
+            if args.packets.is_some() {
+                etm_lines = json_lines(export::EtmRecord::from_packets(&packets))?;
+            }
             (
                 etm_stats::analyze(&packets),
                 decoder.is_synced(),
@@ -569,6 +624,9 @@ fn etm(args: &EtmArgs) -> Result<()> {
             let mut decoder = etmv4::Decoder::new(config);
             let mut packets = Vec::new();
             decoder.feed(etm_bytes, &mut packets);
+            if args.packets.is_some() {
+                etm_lines = json_lines(export::EtmRecord::from_packets(&packets))?;
+            }
             (
                 etm_stats::analyze_v4(&packets),
                 decoder.is_synced(),
@@ -659,12 +717,11 @@ fn etm(args: &EtmArgs) -> Result<()> {
         }
     }
 
-    if let (Some(itm), Some(hz)) = (
-        captured.itm_id.and_then(|id| streams.get(&id)),
-        args.clock.map(f64::from),
-    ) {
+    let itm_stream = captured.itm_id.and_then(|id| streams.get(&id));
+    let mut itm_packets = Vec::new();
+    let hz = args.clock.map(f64::from);
+    if let (Some(itm), Some(hz)) = (itm_stream, hz) {
         let mut timeline = Timeline::after_sync();
-        let mut itm_packets = Vec::new();
         timeline.feed(itm, &mut itm_packets);
         timeline.finish();
         if timeline.decoder().is_synced() {
@@ -672,7 +729,40 @@ fn etm(args: &EtmArgs) -> Result<()> {
             print_swv(&swv::analyze(&itm_packets, hz), hz, itm.len());
         }
     }
+
+    if let Some(path) = &args.packets {
+        let mut lines = etm_lines;
+        if let Some(hz) = hz {
+            lines.extend(json_lines(export::ItmRecord::from_timed(&itm_packets, hz))?);
+        }
+        let mut text = lines.join("\n");
+        text.push('\n');
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        eprintln!("Wrote {}", path.display());
+    }
+    if let Some(path) = &args.perfetto {
+        match hz {
+            Some(hz) if !itm_packets.is_empty() => {
+                let mut perfetto = Perfetto::new(&trace_name(args.elf.as_deref()));
+                perfetto.add_swv(&itm_packets, hz);
+                write_perfetto(path, &perfetto)?;
+            }
+            _ => eprintln!(
+                "Not writing {}: no timed ITM data (needs the SWO sink and --clock); \
+                 ETM packets carry no time",
+                path.display()
+            ),
+        }
+    }
     Ok(())
+}
+
+/// Render records as JSON lines.
+fn json_lines<T: serde::Serialize>(records: impl IntoIterator<Item = T>) -> Result<Vec<String>> {
+    records
+        .into_iter()
+        .map(|r| serde_json::to_string(&r).map_err(Into::into))
+        .collect()
 }
 
 /// Split a formatted capture into per-source streams, printing a summary.
@@ -723,6 +813,31 @@ fn deframe(captured: &Captured) -> Result<std::collections::BTreeMap<u8, Vec<u8>
     }
 
     Ok(streams)
+}
+
+fn trace_name(elf: Option<&std::path::Path>) -> String {
+    elf.and_then(|p| p.file_name())
+        .map_or("xtract".into(), |n| n.to_string_lossy().into_owned())
+}
+
+fn write_perfetto(path: &std::path::Path, perfetto: &Perfetto) -> Result<()> {
+    std::fs::write(path, perfetto.to_json().to_string())
+        .with_context(|| format!("writing {}", path.display()))?;
+    eprintln!("Wrote {} (open at https://ui.perfetto.dev)", path.display());
+    Ok(())
+}
+
+fn write_packets<T: serde::Serialize>(
+    path: &std::path::Path,
+    records: impl IntoIterator<Item = T>,
+) -> Result<()> {
+    let file =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    export::write_json_lines(records, &mut out)?;
+    std::io::Write::flush(&mut out)?;
+    eprintln!("Wrote {}", path.display());
+    Ok(())
 }
 
 fn parse_hex_list(s: &str) -> Result<Vec<u32>, String> {

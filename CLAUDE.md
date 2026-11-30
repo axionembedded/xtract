@@ -58,6 +58,7 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
   6. Stop restores everything in reverse order. TMC data is frame-aligned, so use `Deframer::frame_aligned`.
 - The ETMv4 decoder was written by a subagent from OpenCSD and checked against `v7m_svc_vector` and `v8m_svc_vector` `.ppl` listings (exact), plus `nmi_partial_exec`. The packet quirks it copied from OpenCSD are documented in `etmv4.rs`.
 - The ETM decoder is written from Arm's OpenCSD (`decoder/source/etmv3/trc_pkt_proc_etmv3_impl.cpp`, BSD-3). orbuculum's `traceDecoder_etm35.c` has bugs (8-bit info byte tested against 32-bit masks, unshifted standard-format address bytes), so don't use it as the reference.
+- Exports live in `export.rs`. JSON lines (`ItmRecord`, `EtmRecord`) serialize the packet enums directly: they derive `serde::Serialize` with `#[serde(tag = "type", content = "data")]`, so adding a packet variant changes the JSON schema. `Perfetto` builds Chrome trace-event JSON; times are µs from the first packet, with tracks as fixed `tid`s.
 - `itm::Decoder::after_sync()` discards bytes until the first sync pattern. Captures start with TPIU-reconfiguration noise and mid-packet bytes, which decode into plausible phantom packets (fake stimulus ports, a fake PendSV), so don't decode before sync by default. `Timeline::finish()` returns packets after the last timestamp instead of timing them, because their time is unknown.
 
 ## Hardware facts (verified on the boards)

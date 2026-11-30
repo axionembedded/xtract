@@ -55,7 +55,7 @@ impl Default for Config {
 }
 
 /// Exception information attached to a branch address packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Exception {
     /// Cortex-M exception number (15 = SysTick, 16+n = IRQn).
     pub number: u16,
@@ -64,7 +64,8 @@ pub struct Exception {
     pub resume: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", content = "data")]
 pub enum Packet {
     ASync,
     /// Instruction synchronization: a full address to restart tracing from.

@@ -22,7 +22,7 @@ pub const LAR: u64 = ITM_BASE + 0xFB0;
 pub const TCR_ITMENA: u32 = 1 << 0;
 
 /// How a local timestamp relates to the packets it covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum TimestampRelation {
     Synchronous,
     /// The timestamp was emitted later than the time it records.
@@ -32,7 +32,7 @@ pub enum TimestampRelation {
     BothDelayed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum ExceptionAction {
     Entered,
     Exited,
@@ -40,7 +40,8 @@ pub enum ExceptionAction {
     Returned,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", content = "data")]
 pub enum Packet {
     Sync,
     /// The ITM dropped packets because its FIFO was full.
@@ -344,7 +345,7 @@ fn continuation(
 
 /// A packet with the time it happened, in timestamp clock ticks since the
 /// start of the capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Timed {
     pub ticks: u64,
     pub packet: Packet,

@@ -15,6 +15,7 @@
 //! - [`tmc`], [`funnel`]: on-chip trace buffers (ETB/ETF) and trace funnels.
 //! - [`symbols`]: ELF symbol tables for turning addresses into function names.
 //! - [`profile`]: aggregation and export (text, folded stacks, speedscope).
+//! - [`export`]: decoded packets as JSON lines, and Perfetto timelines.
 //! - [`probe`] (feature `probe`, on by default): [`TargetMemory`] over a probe-rs session.
 
 pub mod coresight;
@@ -27,6 +28,7 @@ pub mod etm4;
 pub mod etm_stats;
 pub mod etmv3;
 pub mod etmv4;
+pub mod export;
 pub mod funnel;
 pub mod itm;
 pub mod memory;
