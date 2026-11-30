@@ -11,7 +11,7 @@ xtract talks to the target through a debug probe (via [probe-rs](https://probe.r
 | PC sampling over SWD (`DWT_PCSR`) | Working | Any SWD probe; Cortex-M with DWT PCSR |
 | Trace capability discovery | Working | Any SWD probe |
 | ITM/DWT over SWO | Working | Probe with SWO capture (ST-LINK/V2-1 and later); ARMv7-M or later |
-| ETM instruction trace | Planned | On-chip trace buffer (ETB/TMC), or a parallel trace probe |
+| ETM instruction trace (ETMv3) | Decoder working; capture depends on the chip | A parallel trace probe and trace pins, or an on-chip trace buffer |
 
 Tested on NUCLEO-F411RE (Cortex-M4) and NUCLEO-L031K6 (Cortex-M0+) through their on-board ST-LINK/V2-1.
 
@@ -77,6 +77,24 @@ ITM port 0 text:
   ticks 237072
   ticks 238073
 ```
+
+### ETM instruction trace
+
+`xtract etm` programs the ETM and captures its output, together with the ITM, through the TPIU formatter over SWO. It decodes ETMv3 packets (Cortex-M3/M4): instruction counts from atoms, exception entries, and branch targets. With `--branch-output`, every taken branch carries its address, so function call counts come out without disassembling the firmware. By default the ETM stalls the core rather than dropping trace when the port can't keep up.
+
+```sh
+xtract etm --probe <serial> --chip <chip> --clock <hz> --elf firmware.elf --branch-output
+xtract etm --input capture.bin --elf firmware.elf                       # TPIU stream from any capture tool
+xtract etm --input buffer.bin --frame-aligned --etm-regs CR,IDR,CCER    # ETB/TMC buffer dump
+```
+
+Whether ETM capture works depends on the chip:
+
+- On STM32F4, the ETM only produces output when DBGMCU `TRACE_MODE` selects the synchronous (parallel) trace port, and that turns SWO off. ETM therefore needs a parallel trace probe on these chips. `xtract etm` explains this when the ETM stream is empty.
+- The NUCLEO-F411RE's 64-pin STM32F411RE has no trace port pins, so its ETM can't be captured at all.
+- Chips with an on-chip trace buffer (ETB, or a TMC configured as ETB/ETF) can capture without a trace probe. Buffer readout isn't implemented yet; dumps can be decoded with `--frame-aligned`.
+
+The decoder was checked against real ETMv3 trace from Arm's OpenCSD test snapshots (TC2: three Cortex-A7 ETMs). It decoded about 19,500 packets with no invalid ones.
 
 ### Choosing between `sample` and `swo`
 

@@ -18,6 +18,7 @@ cargo test -p xtract walks_f411         # one test by name
 cargo clippy --all-targets && cargo fmt
 ./target/debug/xtract list | info | sample | swo ...
 cargo run -p xtract --example itm_dump -- capture.bin [exception]   # debug a raw SWO capture
+cargo run -p xtract --example etm_decode -- <file> <tpiu|frames|raw> <id> <CR> <IDR> <CCER>   # ETM packet stats
 ```
 
 `cargo test` does not relink `target/debug/xtract`; run `cargo build` before testing the CLI on hardware.
@@ -45,6 +46,8 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
 - Anything that needs DWT/ETM registers wraps its work in `cortex_m::with_trace_enabled`, which sets DEMCR.TRCENA and restores it afterwards. Discovery and sampling must not leave target state changed.
 - Host PC sampling: `sampler::sample_pcs` (poll `DWT_PCSR`) → `symbols::SymbolTable::from_elf` (ELF function symbols, Thumb bit cleared, Rust names demangled) → `profile::Profile` / `to_folded` / `to_speedscope`. The SWO path feeds hardware PC samples into the same `Profile`.
 - SWO: `probe::start_swo` uses probe-rs `setup_tracing` (probe receiver, TPIU, ITM, DWT exception trace, vendor pin mux) and then adds PC sampling via `cortex_m::PcSamplePeriod`. It saves DEMCR, DWT_CTRL, ITM_TCR and ITM_TER for `stop_swo` to restore. The TPIU and the STM32 DBGMCU `TRACE_IOEN` setting are left configured. Raw bytes go to `itm::Timeline` (wraps `itm::Decoder`), then to `swv::analyze`.
+- ETM pipeline: raw bytes → `tpiu::Deframer` (`new()` waits for a full sync `FF FF FF 7F` and is used for SWO and trace ports; `frame_aligned()` is for ETB/TMC dumps) → `tpiu::split_by_id` → `etmv3::Decoder` (waits for A-sync; packet format from `etmv3::Config::from_registers(ETMCR, ETMIDR, ETMCCER)`) → `etm_stats::analyze`. `probe::start_etm` = `start_swo` with the formatter + `etm::start` (ETMv3 programming sequence with stall, saves and restores registers). ETMv3 atoms are **per instruction**, not per branch. Turning atoms into an instruction trace needs a Thumb-2 decoder plus the ELF; that's not written yet.
+- The ETM decoder is written from Arm's OpenCSD (`decoder/source/etmv3/trc_pkt_proc_etmv3_impl.cpp`, BSD-3). orbuculum's `traceDecoder_etm35.c` has bugs (8-bit info byte tested against 32-bit masks, unshifted standard-format address bytes), so don't use it as the reference.
 - `itm::Decoder::after_sync()` discards bytes until the first sync pattern. Captures start with TPIU-reconfiguration noise and mid-packet bytes, which decode into plausible phantom packets (fake stimulus ports, a fake PendSV), so don't decode before sync by default. `Timeline::finish()` returns packets after the last timestamp instead of timing them, because their time is unknown.
 
 ## Hardware facts (verified on the boards)
@@ -56,6 +59,12 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
   - **Local timestamps on this Cortex-M4 read one tick short.** (sum of LTS deltas + number of LTS packets) between SysTick entries equals the 16000-cycle reload exactly. Without that, the period read 15993. `itm::LTS_EXTRA_TICKS` adds 1 per LTS. If another core disagrees, measure it the same way with `itm_dump`, using `profile-demo` with SysTick before changing it.
   - The ITM also emits global timestamp packets (probe-rs sets GTSFREQ).
   - With `--pc-interval 4096`, about one overflow per second occurs. At 8192 there are none.
+- ETM on the F411:
+  - ETMv3.5, FIFOFULL (stall) supported, no ETM address comparators, alternative branch encoding.
+  - **The ETM is silent while DBGMCU_CR.TRACE_MODE = async (SWO).** Setting a synchronous mode (`0xA7`/`0xE7`) made it emit, but the TPIU then stops driving SWO. So ETM over SWO is not possible on STM32F4, even though the TPIU formatter does run over SWO: ITM arrives framed on ID 13, and SysTick timing checks out exactly.
+  - The 64-pin F411RE has no PE2–PE6 trace pins (from ST's LQFP64 pinout as remembered; not checked against the datasheet), so this board can't capture ETM even with a probe.
+  - TPIU full syncs over SWO are rare (about 1 per second), so frame decode starts late.
+- Validation data: OpenCSD's `decoder/tests/snapshots/TC2/cstrace.bin` is a frame-aligned ETB dump. It holds ETMv3 (Cortex-A7, cycle-accurate, standard branch encoding, 64-bit timestamps) on IDs 0x10–0x12, with register values in `device_*.ini`. All three decode with zero invalid packets. Building OpenCSD to diff against its packet lister was blocked by the permission system, so ask the user first if you want that comparison.
 
 ## Validating profiles
 
@@ -63,4 +72,9 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
 
 ## Roadmap
 
-Next: ETM decode (ETMv3 packets). ETM over SWO with TPIU continuous formatting (`SwoConfig::set_continuous_formatting`) may be testable on the F411 at very low bandwidth. Real ETM capture needs a trace probe or a part with an on-chip buffer.
+Next:
+- ETB/TMC buffer readout (the no-probe ETM path on chips that have a buffer).
+- Instruction-level reconstruction: a Thumb-2 decoder, then walking atoms through the ELF code.
+- ETMv4 if the next board is a Cortex-M7 or ARMv8-M part.
+
+The user's current boards can't capture ETM, so which of these comes first depends on the hardware they get.

@@ -88,7 +88,7 @@ impl Capabilities {
             (Some(_), None) => (
                 PathStatus::NeedsHardware,
                 "ETM present but no on-chip buffer: needs a parallel trace probe \
-                 (e.g. J-Trace, ORBTrace), or ETM over SWO at very limited bandwidth"
+                 (e.g. J-Trace, ORBTrace) and trace pins on the package"
                     .to_string(),
             ),
         };

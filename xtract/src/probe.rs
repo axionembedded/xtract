@@ -160,6 +160,9 @@ pub struct SwoSettings {
     pub baud: u32,
     /// Hardware PC sampling period, or `None` to leave PC sampling off.
     pub pc_sampling: Option<crate::cortex_m::PcSamplePeriod>,
+    /// Enable the TPIU formatter so several sources (ITM and ETM) can share
+    /// SWO. The stream must then go through [`crate::tpiu::Deframer`].
+    pub tpiu_formatting: bool,
 }
 
 /// Target registers SWO setup changes, saved so [`stop_swo`] can restore them.
@@ -186,6 +189,7 @@ pub fn start_swo(session: &mut Session, settings: &SwoSettings) -> Result<SwoRes
         trace_clock_hz,
         baud,
         pc_sampling,
+        tpiu_formatting,
     } = *settings;
     if baud == 0 || trace_clock_hz % baud != 0 {
         return Err(Error::Other(format!(
@@ -203,7 +207,9 @@ pub fn start_swo(session: &mut Session, settings: &SwoSettings) -> Result<SwoRes
         }
     };
 
-    let config = SwoConfig::new(trace_clock_hz).set_baud(baud);
+    let config = SwoConfig::new(trace_clock_hz)
+        .set_baud(baud)
+        .set_continuous_formatting(tpiu_formatting);
     session.setup_tracing(0, TraceSink::Swo(config))?;
 
     if let Some(period) = pc_sampling {
@@ -212,6 +218,12 @@ pub fn start_swo(session: &mut Session, settings: &SwoSettings) -> Result<SwoRes
         mem.write_u32(cortex_m::DWT_CTRL, period.apply(ctrl))?;
     }
     Ok(restore)
+}
+
+/// The ITM's trace ID in a formatted TPIU stream (ITM_TCR.TraceBusID).
+pub fn itm_trace_id(session: &mut Session) -> Result<u8> {
+    let (mut mem, _) = system_memory(session)?;
+    Ok(((mem.read_u32(crate::itm::TCR)? >> 16) & 0x7F) as u8)
 }
 
 /// SWO bytes received since the last call (waits up to about 10 ms).
@@ -232,4 +244,112 @@ pub fn stop_swo(session: &mut Session, restore: SwoRestore) -> Result<()> {
     }
     session.get_arm_interface()?.disable_swo()?;
     Ok(())
+}
+
+/// An ETM capture in progress: SWO with the TPIU formatter carrying both the
+/// ETM and ITM streams.
+#[derive(Debug, Clone, Copy)]
+pub struct EtmCapture {
+    swo: SwoRestore,
+    etm: crate::etm::Restore,
+    etm_base: u64,
+    /// Trace ID of the ITM stream in the TPIU frames.
+    pub itm_id: u8,
+    /// Trace ID of the ETM stream in the TPIU frames.
+    pub etm_id: u8,
+    /// Packet format settings for [`crate::etmv3::Decoder`].
+    pub decoder: crate::etmv3::Config,
+}
+
+/// Start ETM instruction trace over SWO.
+///
+/// The TPIU formatter is always enabled (ETM cannot share SWO otherwise),
+/// whatever `swo.tpiu_formatting` says.
+pub fn start_etm(
+    session: &mut Session,
+    swo: &SwoSettings,
+    etm: &crate::etm::Settings,
+) -> Result<EtmCapture> {
+    use crate::coresight::{ComponentKind, walk_rom_table};
+    use crate::etm as regs;
+
+    let (etm_base, ccr, idr, ccer) = {
+        let (mut mem, rom) = system_memory(session)?;
+        let components = walk_rom_table(&mut mem, rom)?;
+        let base = components
+            .iter()
+            .find(|c| c.id.kind() == ComponentKind::Etm)
+            .map(|c| c.id.base)
+            .ok_or_else(|| Error::Other("target has no ETM".into()))?;
+        // ETM registers read as zero until DEMCR.TRCENA is set.
+        crate::cortex_m::with_trace_enabled(&mut mem, |mem| {
+            Ok((
+                base,
+                mem.read_u32(base + regs::CCR)?,
+                mem.read_u32(base + regs::IDR)?,
+                mem.read_u32(base + regs::CCER)?,
+            ))
+        })?
+    };
+    let id = crate::etm::EtmId(idr);
+    if id.major() != 3 {
+        return Err(Error::Other(format!("{id} is not supported (ETMv3 only)")));
+    }
+    if etm.stall && ccr & regs::CCR_FIFOFULL == 0 {
+        return Err(Error::Other(
+            "this ETM cannot stall the processor (no FIFOFULL logic); disable stalling".into(),
+        ));
+    }
+
+    let swo_settings = SwoSettings {
+        tpiu_formatting: true,
+        ..*swo
+    };
+    let swo_restore = start_swo(session, &swo_settings)?;
+    let itm_id = itm_trace_id(session)?;
+    if itm_id == etm.trace_id {
+        stop_swo(session, swo_restore)?;
+        return Err(Error::Other(format!(
+            "ETM trace ID {} is already used by the ITM",
+            etm.trace_id
+        )));
+    }
+
+    let started = {
+        let (mut mem, _) = system_memory(session)?;
+        crate::etm::start(&mut mem, etm_base, etm)
+    };
+    let etm_restore = match started {
+        Ok(r) => r,
+        Err(e) => {
+            stop_swo(session, swo_restore)?;
+            return Err(e);
+        }
+    };
+
+    Ok(EtmCapture {
+        swo: swo_restore,
+        etm: etm_restore,
+        etm_base,
+        itm_id,
+        etm_id: etm.trace_id,
+        decoder: {
+            let mut cr = regs::CR_ETM_ENABLE;
+            if etm.branch_output {
+                cr |= regs::CR_BRANCH_OUTPUT;
+            }
+            crate::etmv3::Config::from_registers(cr, idr, ccer)
+        },
+    })
+}
+
+/// Stop the ETM and SWO, restoring the registers both changed.
+pub fn stop_etm(session: &mut Session, capture: EtmCapture) -> Result<()> {
+    let etm_result = {
+        let (mut mem, _) = system_memory(session)?;
+        crate::etm::stop(&mut mem, capture.etm_base, capture.etm)
+    };
+    // Restore SWO/ITM/DWT even if the ETM did not stop cleanly.
+    stop_swo(session, capture.swo)?;
+    etm_result
 }
