@@ -1,0 +1,20 @@
+[package]
+name = "xtract"
+description = "Extract trace and profiling data from Arm Cortex-M targets for host-side visualization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["probe"]
+# Hardware access through probe-rs. Disable to use only the decode, symbolization
+# and export parts of the crate.
+probe = ["dep:probe-rs"]
+
+[dependencies]
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+probe-rs = { version = "0.32", optional = true }
+rustc-demangle = "0.1.28"
+serde_json = "1.0.154"
+thiserror = "2.0.21"

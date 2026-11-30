@@ -1,0 +1,6 @@
+[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+rustflags = ["-C", "link-arg=-Tlink.x"]
+
+[alias]
+f411re = "build --release --features f411re --target thumbv7em-none-eabihf"
+l031k6 = "build --release --features l031k6 --target thumbv6m-none-eabi"

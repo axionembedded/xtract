@@ -1,0 +1,22 @@
+[package]
+name = "profile-demo"
+description = "Test firmware with a known CPU time split, for checking xtract's profiles"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Standalone workspace: this crate is cross-compiled for Cortex-M.
+[workspace]
+
+[features]
+f411re = []
+l031k6 = []
+
+[dependencies]
+cortex-m-rt = "0.7"
+panic-halt = "1"
+
+[profile.release]
+debug = true
+codegen-units = 1

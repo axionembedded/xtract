@@ -1,0 +1,16 @@
+[package]
+name = "xtract-cli"
+description = "Command-line front end for the xtract trace extraction library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "xtract"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+xtract = { path = "../xtract" }

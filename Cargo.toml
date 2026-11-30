@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["xtract", "xtract-cli"]
+# Test firmware is cross-compiled for Cortex-M and has its own workspace.
+exclude = ["firmware"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/axionembedded/xtract"

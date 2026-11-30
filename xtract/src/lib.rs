@@ -1,0 +1,30 @@
+//! Extract trace and profiling data from Arm Cortex-M targets so it can be
+//! visualized on the host after the code has run.
+//!
+//! The crate is split so that most of it works without hardware:
+//!
+//! - [`memory`]: the [`TargetMemory`] trait every hardware access goes through.
+//! - [`coresight`]: CoreSight ROM table walking and component identification.
+//! - [`cortex_m`]: architected Cortex-M debug registers (CPUID, DEMCR, DWT).
+//! - [`etm`], [`etb`]: ETMv3 and ETB register maps.
+//! - [`discover`]: capability discovery, i.e. which capture paths a target supports.
+//! - [`sampler`]: statistical PC sampling through `DWT_PCSR`.
+//! - [`symbols`]: ELF symbol tables for turning addresses into function names.
+//! - [`profile`]: aggregation and export (text, folded stacks, speedscope).
+//! - [`probe`] (feature `probe`, on by default): [`TargetMemory`] over a probe-rs session.
+
+pub mod coresight;
+pub mod cortex_m;
+pub mod discover;
+pub mod error;
+pub mod etb;
+pub mod etm;
+pub mod memory;
+#[cfg(feature = "probe")]
+pub mod probe;
+pub mod profile;
+pub mod sampler;
+pub mod symbols;
+
+pub use error::{Error, Result};
+pub use memory::TargetMemory;
