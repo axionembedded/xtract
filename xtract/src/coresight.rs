@@ -16,6 +16,10 @@ const DEVTYPE: u64 = 0xFCC;
 const DEVARCH: u64 = 0xFBC;
 
 const DEVARCH_PRESENT: u32 = 1 << 20;
+
+/// Value written to a component's Lock Access Register (offset 0xFB0) to
+/// unlock its programming registers.
+pub const LAR_UNLOCK: u32 = 0xC5AC_CE55;
 const ARM_JEP106: Jep106 = Jep106 {
     continuation: 4,
     code: 0x3B,

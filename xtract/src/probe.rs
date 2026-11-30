@@ -149,3 +149,87 @@ pub fn system_memory(session: &mut Session) -> Result<(ApMemory<'_>, u64)> {
     let inner = interface.memory_interface(&ap)?;
     Ok((ApMemory { inner }, base & !0xFFF))
 }
+
+/// SWO capture configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct SwoSettings {
+    /// TPIU clock in Hz; on Cortex-M this is normally the core clock (HCLK).
+    pub trace_clock_hz: u32,
+    /// SWO UART baud rate. Must divide `trace_clock_hz` evenly and be supported
+    /// by the probe (ST-LINK/V2-1: up to 2 MHz).
+    pub baud: u32,
+    /// Hardware PC sampling period, or `None` to leave PC sampling off.
+    pub pc_sampling: Option<crate::cortex_m::PcSamplePeriod>,
+}
+
+/// Target registers SWO setup changes, saved so [`stop_swo`] can restore them.
+#[derive(Debug, Clone, Copy)]
+pub struct SwoRestore {
+    demcr: u32,
+    dwt_ctrl: u32,
+    itm_tcr: u32,
+    itm_ter: u32,
+}
+
+/// Configure the target and probe for ITM/DWT trace over SWO and start capturing.
+///
+/// probe-rs sets up the TPIU, the probe's SWO receiver, the ITM (local
+/// timestamps, all stimulus ports) and DWT exception trace, plus vendor pin
+/// muxing when the chip is known (e.g. STM32 DBGMCU TRACE_IOEN). xtract adds
+/// PC sampling on top.
+pub fn start_swo(session: &mut Session, settings: &SwoSettings) -> Result<SwoRestore> {
+    use crate::{cortex_m, itm};
+    use probe_rs::architecture::arm::SwoConfig;
+    use probe_rs::architecture::arm::component::TraceSink;
+
+    let SwoSettings {
+        trace_clock_hz,
+        baud,
+        pc_sampling,
+    } = *settings;
+    if baud == 0 || trace_clock_hz % baud != 0 {
+        return Err(Error::Other(format!(
+            "SWO baud {baud} must divide the trace clock {trace_clock_hz} Hz evenly"
+        )));
+    }
+
+    let restore = {
+        let (mut mem, _) = system_memory(session)?;
+        SwoRestore {
+            demcr: mem.read_u32(cortex_m::DEMCR)?,
+            dwt_ctrl: mem.read_u32(cortex_m::DWT_CTRL)?,
+            itm_tcr: mem.read_u32(itm::TCR)?,
+            itm_ter: mem.read_u32(itm::TER)?,
+        }
+    };
+
+    let config = SwoConfig::new(trace_clock_hz).set_baud(baud);
+    session.setup_tracing(0, TraceSink::Swo(config))?;
+
+    if let Some(period) = pc_sampling {
+        let (mut mem, _) = system_memory(session)?;
+        let ctrl = mem.read_u32(cortex_m::DWT_CTRL)?;
+        mem.write_u32(cortex_m::DWT_CTRL, period.apply(ctrl))?;
+    }
+    Ok(restore)
+}
+
+/// SWO bytes received since the last call (waits up to about 10 ms).
+pub fn read_swo(session: &mut Session) -> Result<Vec<u8>> {
+    Ok(session.read_trace_data()?)
+}
+
+/// Stop SWO capture and put the ITM, DWT and DEMCR back as they were.
+pub fn stop_swo(session: &mut Session, restore: SwoRestore) -> Result<()> {
+    use crate::{coresight, cortex_m, itm};
+    {
+        let (mut mem, _) = system_memory(session)?;
+        mem.write_u32(itm::LAR, coresight::LAR_UNLOCK)?;
+        mem.write_u32(itm::TCR, restore.itm_tcr)?;
+        mem.write_u32(itm::TER, restore.itm_ter)?;
+        mem.write_u32(cortex_m::DWT_CTRL, restore.dwt_ctrl)?;
+        mem.write_u32(cortex_m::DEMCR, restore.demcr)?;
+    }
+    session.get_arm_interface()?.disable_swo()?;
+    Ok(())
+}

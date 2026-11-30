@@ -9,6 +9,7 @@
 //! - [`etm`], [`etb`]: ETMv3 and ETB register maps.
 //! - [`discover`]: capability discovery, i.e. which capture paths a target supports.
 //! - [`sampler`]: statistical PC sampling through `DWT_PCSR`.
+//! - [`itm`]: ITM/DWT packet decoding for SWO captures; [`swv`] summarizes them.
 //! - [`symbols`]: ELF symbol tables for turning addresses into function names.
 //! - [`profile`]: aggregation and export (text, folded stacks, speedscope).
 //! - [`probe`] (feature `probe`, on by default): [`TargetMemory`] over a probe-rs session.
@@ -19,11 +20,13 @@ pub mod discover;
 pub mod error;
 pub mod etb;
 pub mod etm;
+pub mod itm;
 pub mod memory;
 #[cfg(feature = "probe")]
 pub mod probe;
 pub mod profile;
 pub mod sampler;
+pub mod swv;
 pub mod symbols;
 
 pub use error::{Error, Result};

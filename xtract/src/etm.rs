@@ -34,8 +34,7 @@ pub const fn cntrldvr(n: u64) -> u64 {
     0x140 + 4 * n
 }
 
-/// Value written to LAR to unlock the ETM's programming registers.
-pub const LAR_UNLOCK: u32 = 0xC5AC_CE55;
+pub use crate::coresight::LAR_UNLOCK;
 
 /// CR bits.
 pub const CR_POWER_DOWN: u32 = 1 << 0;

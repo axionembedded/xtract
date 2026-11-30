@@ -16,7 +16,8 @@ cargo test                              # all unit tests; no hardware needed
 cargo test -p xtract coresight::        # one module's tests
 cargo test -p xtract walks_f411         # one test by name
 cargo clippy --all-targets && cargo fmt
-./target/debug/xtract list | info | sample ...
+./target/debug/xtract list | info | sample | swo ...
+cargo run -p xtract --example itm_dump -- capture.bin [exception]   # debug a raw SWO capture
 ```
 
 `cargo test` does not relink `target/debug/xtract`; run `cargo build` before testing the CLI on hardware.
@@ -42,18 +43,24 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
 - `probe.rs` (feature `probe`, default) is the only probe-rs-specific code. `system_memory` finds the first MEM-AP with a debug base address and returns an `ApMemory` plus the root ROM table address. MEM-AP reads don't halt the core. Without `--chip`, `connect` tries probe-rs auto-detect (fails for STM32), then attaches as generic `Cortex-M0`. That works on any Cortex-M, because xtract only uses MEM-AP memory access.
 - `discover.rs` combines the ROM table walk (`coresight.rs`), CPUID/DWT (`cortex_m.rs`) and the ETM ID (`etm.rs`) into `Capabilities::capture_paths()`. Component kinds are identified first by Arm part number, then by DEVARCH, then by CoreSight DEVTYPE.
 - Anything that needs DWT/ETM registers wraps its work in `cortex_m::with_trace_enabled`, which sets DEMCR.TRCENA and restores it afterwards. Discovery and sampling must not leave target state changed.
-- Pipeline: `sampler::sample_pcs` (poll `DWT_PCSR`) → `symbols::SymbolTable::from_elf` (ELF function symbols, Thumb bit cleared, Rust names demangled) → `profile::Profile` / `to_folded` / `to_speedscope`.
+- Host PC sampling: `sampler::sample_pcs` (poll `DWT_PCSR`) → `symbols::SymbolTable::from_elf` (ELF function symbols, Thumb bit cleared, Rust names demangled) → `profile::Profile` / `to_folded` / `to_speedscope`. The SWO path feeds hardware PC samples into the same `Profile`.
+- SWO: `probe::start_swo` uses probe-rs `setup_tracing` (probe receiver, TPIU, ITM, DWT exception trace, vendor pin mux) and then adds PC sampling via `cortex_m::PcSamplePeriod`. It saves DEMCR, DWT_CTRL, ITM_TCR and ITM_TER for `stop_swo` to restore. The TPIU and the STM32 DBGMCU `TRACE_IOEN` setting are left configured. Raw bytes go to `itm::Timeline` (wraps `itm::Decoder`), then to `swv::analyze`.
+- `itm::Decoder::after_sync()` discards bytes until the first sync pattern. Captures start with TPIU-reconfiguration noise and mid-packet bytes, which decode into plausible phantom packets (fake stimulus ports, a fake PendSV), so don't decode before sync by default. `Timeline::finish()` returns packets after the last timestamp instead of timing them, because their time is unknown.
 
 ## Hardware facts (verified on the boards)
 
 - STM32F411 (Cortex-M4): ITM, DWT (cycle counter, PCSR), TPIU and ETMv3.5 at `0xE0041000`, but **no ETB or other on-chip trace buffer**. ETM data can only leave through the TPIU: a parallel trace port or SWO. The old C code's ETB at `0xE0051000` never existed.
 - STM32L031 (Cortex-M0+): only SCS, DWT (2 comparators, PCSR works) and BPU. No ITM, SWO, ETM or MTB. ST's vendor ROM table at `0xF0000000` nests the Arm table at `0xE00FF000`.
 - On ARMv6-M the DWT_CTRL `NO*` feature bits are reserved; `DwtInfo::decode` treats baseline cores as having none of those features.
+- SWO on the F411 works through the Nucleo's ST-LINK/V2-1 at 2 MHz baud with a 16 MHz HSI clock.
+  - **Local timestamps on this Cortex-M4 read one tick short.** (sum of LTS deltas + number of LTS packets) between SysTick entries equals the 16000-cycle reload exactly. Without that, the period read 15993. `itm::LTS_EXTRA_TICKS` adds 1 per LTS. If another core disagrees, measure it the same way with `itm_dump`, using `profile-demo` with SysTick before changing it.
+  - The ITM also emits global timestamp packets (probe-rs sets GTSFREQ).
+  - With `--pc-interval 4096`, about one overflow per second occurs. At 8192 there are none.
 
 ## Validating profiles
 
-`firmware/profile-demo` spends time in `work_heavy`/`work_medium`/`work_light` at 3:2:1, so samples should come out near 50/33/17%. The loop bound goes through `black_box` so every function's loop has the same instructions. Without that, M0+ codegen differed per function and skewed the expected split to 45/36/18. Check disassembly (`arm-none-eabi-objdump -d`) before blaming the sampler.
+`firmware/profile-demo` spends time in `work_heavy`/`work_medium`/`work_light` at 3:2:1, so samples should come out near 50/33/17%. It also runs SysTick at 1 kHz (period `CPU_HZ/1000` cycles, so exactly 16000 on the F411 and a sharp check for SWO timing), and on the F411 writes the loop count to ITM port 1 and `ticks N` text to port 0 about once a second. The ITM writes check TCR.ITMENA and TER first, so they cost nothing without a debugger. The loop bound goes through `black_box` so every function's loop has the same instructions. Without that, M0+ codegen differed per function and skewed the expected split to 45/36/18. Check disassembly (`arm-none-eabi-objdump -d`) before blaming the sampler.
 
 ## Roadmap
 
-Next: ITM/DWT over SWO on the F411 (probe-rs `Session::setup_tracing` / `read_trace_data` support ST-LINK SWO). Then ETM decode (ETMv3 packets, possibly ETM over SWO with TPIU formatting), and real ETM capture once a trace probe or a part with an on-chip buffer is available.
+Next: ETM decode (ETMv3 packets). ETM over SWO with TPIU continuous formatting (`SwoConfig::set_continuous_formatting`) may be testable on the F411 at very low bandwidth. Real ETM capture needs a trace probe or a part with an on-chip buffer.

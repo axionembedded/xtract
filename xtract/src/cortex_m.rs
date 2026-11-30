@@ -17,6 +17,50 @@ pub const DWT_CYCCNT: u64 = 0xE000_1004;
 /// DWT Program Counter Sample Register.
 pub const DWT_PCSR: u64 = 0xE000_101C;
 
+/// DWT_CTRL bits (ARMv7-M / ARMv8-M Mainline).
+pub const DWT_CTRL_CYCCNTENA: u32 = 1 << 0;
+const DWT_CTRL_POSTPRESET_MASK: u32 = 0xF << 1;
+pub const DWT_CTRL_CYCTAP: u32 = 1 << 9;
+pub const DWT_CTRL_PCSAMPLENA: u32 = 1 << 12;
+pub const DWT_CTRL_EXCTRCENA: u32 = 1 << 16;
+
+/// Period of DWT periodic PC sample packets.
+///
+/// The DWT emits a PC sample each time its POSTCNT counter underflows. POSTCNT
+/// counts down once every 64 cycles (CYCTAP = 0) or 1024 cycles (CYCTAP = 1),
+/// reloading from POSTPRESET, so the period is `(POSTPRESET + 1) * tap` cycles:
+/// 64..=1024 in steps of 64, or 1024..=16384 in steps of 1024.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcSamplePeriod {
+    pub cyctap: bool,
+    pub postpreset: u8,
+}
+
+impl PcSamplePeriod {
+    pub fn cycles(self) -> u32 {
+        let tap = if self.cyctap { 1024 } else { 64 };
+        (u32::from(self.postpreset) + 1) * tap
+    }
+
+    /// The supported period closest to `cycles`.
+    pub fn nearest(cycles: u32) -> Self {
+        (0..16u8)
+            .flat_map(|postpreset| [false, true].map(|cyctap| Self { cyctap, postpreset }))
+            .min_by_key(|p| (p.cycles().abs_diff(cycles), p.cyctap))
+            .expect("non-empty")
+    }
+
+    /// DWT_CTRL value that enables cycle counting and PC sampling at this period.
+    pub fn apply(self, dwt_ctrl: u32) -> u32 {
+        let mut ctrl = dwt_ctrl & !(DWT_CTRL_POSTPRESET_MASK | DWT_CTRL_CYCTAP);
+        ctrl |= u32::from(self.postpreset) << 1;
+        if self.cyctap {
+            ctrl |= DWT_CTRL_CYCTAP;
+        }
+        ctrl | DWT_CTRL_CYCCNTENA | DWT_CTRL_PCSAMPLENA
+    }
+}
+
 /// Decoded CPUID register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuId(pub u32);
@@ -141,6 +185,26 @@ mod tests {
         let l031 = DwtInfo::decode(0x2000_0000, true);
         assert_eq!(l031.comparators, 2);
         assert!(!l031.cycle_counter && !l031.trace_packets && !l031.profiling_counters);
+    }
+
+    #[test]
+    fn picks_nearest_pc_sample_period() {
+        assert_eq!(PcSamplePeriod::nearest(4096).cycles(), 4096);
+        assert_eq!(PcSamplePeriod::nearest(64).cycles(), 64);
+        assert_eq!(PcSamplePeriod::nearest(1).cycles(), 64);
+        assert_eq!(PcSamplePeriod::nearest(100_000).cycles(), 16384);
+        assert_eq!(PcSamplePeriod::nearest(1000).cycles(), 1024);
+        let p = PcSamplePeriod::nearest(4096);
+        assert_eq!(
+            p,
+            PcSamplePeriod {
+                cyctap: true,
+                postpreset: 3
+            }
+        );
+        // Keeps unrelated bits (SYNCTAP, EXCTRCENA), replaces POSTPRESET and CYCTAP.
+        let ctrl = p.apply(0x4001_0C1E);
+        assert_eq!(ctrl, 0x4001_1E07);
     }
 
     #[test]
