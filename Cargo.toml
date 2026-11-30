@@ -9,3 +9,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/axionembedded/xtract"
+keywords = ["arm", "cortex-m", "trace", "etm", "profiling"]
+categories = [
+    "embedded",
+    "hardware-support",
+    "development-tools::profiling",
+    "development-tools::debugging",
+]

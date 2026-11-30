@@ -1,10 +1,18 @@
 [package]
 name = "xtract-cli"
-description = "Command-line front end for the xtract trace extraction library"
+description = "Capture and decode Arm Cortex-M trace (ETM, ITM/DWT over SWO, on-chip trace buffers, PC sampling) from the command line"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories = [
+    "command-line-utilities",
+    "embedded",
+    "development-tools::profiling",
+    "development-tools::debugging",
+]
+readme = "../README.md"
 
 [[bin]]
 name = "xtract"
