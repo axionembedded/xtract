@@ -150,6 +150,66 @@ pub fn system_memory(session: &mut Session) -> Result<(ApMemory<'_>, u64)> {
     Ok((ApMemory { inner }, base & !0xFFF))
 }
 
+/// Every MEM-AP that has a debug base address: (AP index, ROM table base).
+/// Only ADIv5 (APv1) addresses are listed.
+pub fn memory_aps(session: &mut Session) -> Result<Vec<(u8, u64)>> {
+    let interface = session.get_arm_interface()?;
+    let mut found = Vec::new();
+    for ap in interface.access_ports(DpAddress::Default)? {
+        let Ok(index) = ap.ap_v1() else { continue };
+        let Ok(mut memory) = interface.memory_interface(&ap) else {
+            continue;
+        };
+        if let Ok(base) = memory.base_address()
+            && base != 0
+        {
+            found.push((index, base & !0xFFF));
+        }
+    }
+    Ok(found)
+}
+
+/// Memory through MEM-AP `ap` (APv1 index on the default debug port).
+pub fn ap_memory(session: &mut Session, ap: u8) -> Result<ApMemory<'_>> {
+    use probe_rs::architecture::arm::FullyQualifiedApAddress;
+    let interface = session.get_arm_interface()?;
+    let inner = interface.memory_interface(&FullyQualifiedApAddress::v1_with_default_dp(ap))?;
+    Ok(ApMemory { inner })
+}
+
+/// [`crate::discover::discover`] through the first MEM-AP (the CPU's view),
+/// plus the components behind every other MEM-AP. SoCs like the STM32H7 put
+/// trace funnels and buffers on a separate debug AP.
+pub fn discover_all(session: &mut Session) -> Result<crate::discover::Capabilities> {
+    let aps = memory_aps(session)?;
+    let &(cpu_ap, cpu_base) = aps
+        .first()
+        .ok_or_else(|| Error::Other("no MEM-AP with a debug base address".into()))?;
+    let mut caps = {
+        let mut mem = ap_memory(session, cpu_ap)?;
+        crate::discover::discover(&mut mem, cpu_base)?
+    };
+    for c in &mut caps.components {
+        c.ap = cpu_ap;
+    }
+    for &(ap, base) in &aps[1..] {
+        let mut mem = ap_memory(session, ap)?;
+        // A debug AP may be unpowered or unclocked; report what is reachable.
+        let Ok(components) = crate::coresight::walk_rom_table_on_ap(&mut mem, base, ap) else {
+            continue;
+        };
+        for c in components {
+            let duplicate = caps.components.iter().any(|seen| {
+                seen.id.base == c.id.base && seen.id.peripheral_id == c.id.peripheral_id
+            });
+            if !duplicate {
+                caps.components.push(c);
+            }
+        }
+    }
+    Ok(caps)
+}
+
 /// SWO capture configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct SwoSettings {
@@ -352,4 +412,189 @@ pub fn stop_etm(session: &mut Session, capture: EtmCapture) -> Result<()> {
     // Restore SWO/ITM/DWT even if the ETM did not stop cleanly.
     stop_swo(session, capture.swo)?;
     etm_result
+}
+
+/// Funnels that only feed SWO and must stay disabled when SWO isn't being
+/// read: with nothing draining SWO, its backpressure can stall the trace bus
+/// (see probe-rs's STM32H7 sequence).
+const SWO_ONLY_FUNNELS: &[u64] = &[
+    0xE00E_4000, // STM32H7 SWTF
+];
+
+/// Packet format information for decoding a captured ETM stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtmFormat {
+    V3(crate::etmv3::Config),
+    V4(crate::etm4::Registers),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EtmRestore {
+    V3(crate::etm::Restore),
+    V4(crate::etm4::Restore),
+}
+
+/// An ETM capture into an on-chip trace buffer (TMC as ETF/ETB), started by
+/// [`start_etm_buffer`].
+#[derive(Debug, Clone)]
+pub struct BufferCapture {
+    cpu_ap: u8,
+    etm_base: u64,
+    etm: EtmRestore,
+    tmc_ap: u8,
+    tmc_base: u64,
+    tmc: crate::tmc::Restore,
+    funnels: Vec<(u8, u64, u32)>,
+    demcr: u32,
+    /// Buffer size in bytes: at most this much of the most recent trace is kept.
+    pub buffer_bytes: u32,
+    pub etm_id: u8,
+    pub format: EtmFormat,
+}
+
+/// ETM capture settings for an on-chip buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct BufferSettings {
+    pub trace_id: u8,
+    /// Emit an address for every taken branch.
+    pub branch_output: bool,
+}
+
+/// Start ETM trace into the target's on-chip trace buffer. No trace probe
+/// is needed: the buffer is read back over SWD by [`stop_etm_buffer`].
+///
+/// Enables DEMCR.TRCENA, the TMC in circular mode with the formatter on,
+/// every trace funnel input (except SWO-only funnels), then the ETM.
+pub fn start_etm_buffer(session: &mut Session, settings: &BufferSettings) -> Result<BufferCapture> {
+    use crate::coresight::ComponentKind;
+    use crate::{cortex_m, etm, etm4, funnel, tmc};
+
+    let caps = discover_all(session)?;
+    let etm_c = caps
+        .find(ComponentKind::Etm)
+        .ok_or_else(|| Error::Other("target has no ETM".into()))?
+        .clone();
+    let tmc_c = caps
+        .components
+        .iter()
+        .find(|c| c.id.kind() == ComponentKind::Tmc)
+        .cloned()
+        .ok_or_else(|| {
+            let etb = caps.has(ComponentKind::Etb);
+            Error::Other(if etb {
+                "target has a CoreSight ETB; only TMC (ETF/ETB-configured) buffers are supported so far".into()
+            } else {
+                "target has no on-chip trace buffer (TMC)".into()
+            })
+        })?;
+    let funnels: Vec<_> = caps
+        .components
+        .iter()
+        .filter(|c| c.id.kind() == ComponentKind::Funnel && !SWO_ONLY_FUNNELS.contains(&c.id.base))
+        .map(|c| (c.ap, c.id.base))
+        .collect();
+
+    // DEMCR.TRCENA powers the CPU trace components; keep it set while capturing.
+    let demcr = {
+        let mut mem = ap_memory(session, etm_c.ap)?;
+        let demcr = mem.read_u32(cortex_m::DEMCR)?;
+        mem.write_u32(cortex_m::DEMCR, demcr | cortex_m::DEMCR_TRCENA)?;
+        demcr
+    };
+
+    let (tmc_restore, buffer_bytes) = {
+        let mut mem = ap_memory(session, tmc_c.ap)?;
+        match tmc::config_type(&mut mem, tmc_c.id.base)? {
+            tmc::ConfigType::Etf | tmc::ConfigType::Etb => {}
+            other => {
+                return Err(Error::Other(format!(
+                    "TMC at {:#010x} is configured as {other:?}; only ETF/ETB buffers are supported",
+                    tmc_c.id.base
+                )));
+            }
+        }
+        let bytes = tmc::buffer_bytes(&mut mem, tmc_c.id.base)?;
+        (tmc::start_circular(&mut mem, tmc_c.id.base)?, bytes)
+    };
+
+    let mut funnel_restore = Vec::new();
+    for &(ap, base) in &funnels {
+        let mut mem = ap_memory(session, ap)?;
+        funnel_restore.push((ap, base, funnel::enable_all(&mut mem, base)?));
+    }
+
+    let (etm_restore, format) = {
+        let mut mem = ap_memory(session, etm_c.ap)?;
+        let base = etm_c.id.base;
+        if etm4::is_etmv4(&mut mem, base)? {
+            let s = etm4::Settings {
+                trace_id: settings.trace_id,
+                branch_broadcast: settings.branch_output,
+                ..Default::default()
+            };
+            let (restore, regs) = etm4::start(&mut mem, base, &s)?;
+            (EtmRestore::V4(restore), EtmFormat::V4(regs))
+        } else {
+            let s = etm::Settings {
+                trace_id: settings.trace_id,
+                stall: false,
+                branch_output: settings.branch_output,
+                ..Default::default()
+            };
+            let idr = mem.read_u32(base + etm::IDR)?;
+            let ccer = mem.read_u32(base + etm::CCER)?;
+            let restore = etm::start(&mut mem, base, &s)?;
+            let cr = mem.read_u32(base + etm::CR)?;
+            (
+                EtmRestore::V3(restore),
+                EtmFormat::V3(crate::etmv3::Config::from_registers(cr, idr, ccer)),
+            )
+        }
+    };
+
+    Ok(BufferCapture {
+        cpu_ap: etm_c.ap,
+        etm_base: etm_c.id.base,
+        etm: etm_restore,
+        tmc_ap: tmc_c.ap,
+        tmc_base: tmc_c.id.base,
+        tmc: tmc_restore,
+        funnels: funnel_restore,
+        demcr,
+        buffer_bytes,
+        etm_id: settings.trace_id,
+        format,
+    })
+}
+
+/// Stop the ETM, read the trace buffer and restore every register
+/// [`start_etm_buffer`] changed. The data is frame-aligned formatter output
+/// (decode with [`crate::tpiu::Deframer::frame_aligned`]).
+pub fn stop_etm_buffer(
+    session: &mut Session,
+    capture: &BufferCapture,
+) -> Result<crate::tmc::Capture> {
+    use crate::{cortex_m, etm, etm4, funnel, tmc};
+
+    let etm_result = {
+        let mut mem = ap_memory(session, capture.cpu_ap)?;
+        match capture.etm {
+            EtmRestore::V3(r) => etm::stop(&mut mem, capture.etm_base, r),
+            EtmRestore::V4(r) => etm4::stop(&mut mem, capture.etm_base, r),
+        }
+    };
+    let data = {
+        let mut mem = ap_memory(session, capture.tmc_ap)?;
+        tmc::stop_and_read(&mut mem, capture.tmc_base, capture.tmc)
+    };
+    for &(ap, base, previous) in capture.funnels.iter().rev() {
+        let mut mem = ap_memory(session, ap)?;
+        funnel::restore(&mut mem, base, previous)?;
+    }
+    {
+        let mut mem = ap_memory(session, capture.cpu_ap)?;
+        mem.write_u32(cortex_m::DEMCR, capture.demcr)?;
+    }
+    etm_result?;
+    data
 }

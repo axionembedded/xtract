@@ -6,12 +6,13 @@
 //! - [`memory`]: the [`TargetMemory`] trait every hardware access goes through.
 //! - [`coresight`]: CoreSight ROM table walking and component identification.
 //! - [`cortex_m`]: architected Cortex-M debug registers (CPUID, DEMCR, DWT).
-//! - [`etm`], [`etb`]: ETMv3 and ETB register maps and ETM programming.
+//! - [`etm`], [`etm4`], [`etb`]: ETMv3/ETMv4 and ETB register maps and ETM programming.
 //! - [`discover`]: capability discovery, i.e. which capture paths a target supports.
 //! - [`sampler`]: statistical PC sampling through `DWT_PCSR`.
 //! - [`itm`]: ITM/DWT packet decoding for SWO captures; [`swv`] summarizes them.
 //! - [`tpiu`]: TPIU formatter frames, which carry ETM and ITM on one port.
 //! - [`etmv3`]: ETMv3 packet decoding; [`etm_stats`] summarizes a capture.
+//! - [`tmc`], [`funnel`]: on-chip trace buffers (ETB/ETF) and trace funnels.
 //! - [`symbols`]: ELF symbol tables for turning addresses into function names.
 //! - [`profile`]: aggregation and export (text, folded stacks, speedscope).
 //! - [`probe`] (feature `probe`, on by default): [`TargetMemory`] over a probe-rs session.
@@ -22,8 +23,11 @@ pub mod discover;
 pub mod error;
 pub mod etb;
 pub mod etm;
+pub mod etm4;
 pub mod etm_stats;
 pub mod etmv3;
+pub mod etmv4;
+pub mod funnel;
 pub mod itm;
 pub mod memory;
 #[cfg(feature = "probe")]
@@ -32,6 +36,7 @@ pub mod profile;
 pub mod sampler;
 pub mod swv;
 pub mod symbols;
+pub mod tmc;
 pub mod tpiu;
 
 pub use error::{Error, Result};

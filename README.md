@@ -11,7 +11,7 @@ xtract talks to the target through a debug probe (via [probe-rs](https://probe.r
 | PC sampling over SWD (`DWT_PCSR`) | Working | Any SWD probe; Cortex-M with DWT PCSR |
 | Trace capability discovery | Working | Any SWD probe |
 | ITM/DWT over SWO | Working | Probe with SWO capture (ST-LINK/V2-1 and later); ARMv7-M or later |
-| ETM instruction trace (ETMv3) | Decoder working; capture depends on the chip | A parallel trace probe and trace pins, or an on-chip trace buffer |
+| ETM instruction trace (ETMv3, ETMv4) | Decoders working; capture depends on the chip | An on-chip trace buffer (e.g. STM32H7), or a parallel trace probe and trace pins |
 
 Tested on NUCLEO-F411RE (Cortex-M4) and NUCLEO-L031K6 (Cortex-M0+) through their on-board ST-LINK/V2-1.
 
@@ -80,21 +80,34 @@ ITM port 0 text:
 
 ### ETM instruction trace
 
-`xtract etm` programs the ETM and captures its output, together with the ITM, through the TPIU formatter over SWO. It decodes ETMv3 packets (Cortex-M3/M4): instruction counts from atoms, exception entries, and branch targets. With `--branch-output`, every taken branch carries its address, so function call counts come out without disassembling the firmware. By default the ETM stalls the core rather than dropping trace when the port can't keep up.
+`xtract etm` programs the ETM (ETMv3 on Cortex-M3/M4, ETMv4 on Cortex-M7 and ARMv8-M) and captures its output into one of two sinks:
+
+- `--sink buffer`: the on-chip trace buffer (a CoreSight TMC configured as ETF/ETB). This needs no trace probe. The target runs for `--duration` seconds, then xtract stops trace and reads the buffer over SWD. The buffer is circular, so it holds the most recent trace: 4 KB on an STM32H7.
+- `--sink swo`: SWO through the TPIU formatter, with the ITM alongside. This needs `--clock`. By default the ETMv3 stalls the core rather than dropping trace when SWO can't keep up.
+- `--sink auto` (the default) uses the buffer when the target has one.
+
+The report gives atom counts, exception entries and branch targets. In ETMv3 an atom is one instruction; in ETMv4 it's one branch-type element. With `--branch-output`, every taken branch carries its address, so function call counts come out without disassembling the firmware. xtract restores every register it touched: ETM, TMC, trace funnels and DEMCR.
 
 ```sh
-xtract etm --probe <serial> --chip <chip> --clock <hz> --elf firmware.elf --branch-output
+xtract etm --probe <serial> --chip STM32H753ZITx --elf firmware.elf --branch-output   # on-chip buffer
+xtract etm --probe <serial> --chip <chip> --sink swo --clock <hz> --elf firmware.elf
 xtract etm --input capture.bin --elf firmware.elf                       # TPIU stream from any capture tool
-xtract etm --input buffer.bin --frame-aligned --etm-regs CR,IDR,CCER    # ETB/TMC buffer dump
+xtract etm --input buffer.bin --frame-aligned --etm-regs CR,IDR,CCER    # ETMv3 buffer dump
+xtract etm --input etm.bin --unformatted --etm4-regs IDR0,IDR1,IDR2,IDR8,CONFIGR      # raw ETMv4 stream
 ```
+
+On an STM32H7, pass `--chip` (for example `STM32H753ZITx`). probe-rs only enables the H7's debug clock domains when it knows the chip, and the trace buffer and funnels are unreachable without them.
 
 Whether ETM capture works depends on the chip:
 
 - On STM32F4, the ETM only produces output when DBGMCU `TRACE_MODE` selects the synchronous (parallel) trace port, and that turns SWO off. ETM therefore needs a parallel trace probe on these chips. `xtract etm` explains this when the ETM stream is empty.
 - The NUCLEO-F411RE's 64-pin STM32F411RE has no trace port pins, so its ETM can't be captured at all.
-- Chips with an on-chip trace buffer (ETB, or a TMC configured as ETB/ETF) can capture without a trace probe. Buffer readout isn't implemented yet; dumps can be decoded with `--frame-aligned`.
+- Chips with a TMC-based on-chip trace buffer (such as the STM32H7's 4 KB ETF) can capture without a trace probe using `--sink buffer`. This hasn't been run on real hardware yet. Plain CoreSight ETBs aren't supported yet.
 
-The decoder was checked against real ETMv3 trace from Arm's OpenCSD test snapshots (TC2: three Cortex-A7 ETMs). It decoded about 19,500 packets with no invalid ones.
+Both decoders were checked against Arm's OpenCSD test snapshots:
+
+- ETMv3: TC2, three Cortex-A7 ETMs, about 19,500 packets with no invalid ones.
+- ETMv4: Cortex-M7 and ARMv8-M SVC traces matched OpenCSD's packet listings exactly, and a Cortex-M33 NMI trace decoded cleanly.
 
 ### Choosing between `sample` and `swo`
 

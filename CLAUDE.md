@@ -27,8 +27,9 @@ Test firmware is a separate workspace, cross-compiled (aliases in `firmware/prof
 
 ```sh
 cd firmware/profile-demo
-cargo f411re    # -> target/thumbv7em-none-eabihf/release/profile-demo
-cargo l031k6    # -> target/thumbv6m-none-eabi/release/profile-demo
+cargo f411re    # -> target/f411re/thumbv7em-none-eabihf/release/profile-demo
+cargo l031k6    # -> target/l031k6/thumbv6m-none-eabi/release/profile-demo
+cargo h753zi    # -> target/h753zi/thumbv7em-none-eabihf/release/profile-demo (no board yet)
 ```
 
 Flash with OpenOCD (`probe-rs` CLI isn't installed). Use `stlink-dap.cfg` with `dapdirect_swd`: the default HLA transport can't do AP-level operations.
@@ -47,6 +48,15 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
 - Host PC sampling: `sampler::sample_pcs` (poll `DWT_PCSR`) → `symbols::SymbolTable::from_elf` (ELF function symbols, Thumb bit cleared, Rust names demangled) → `profile::Profile` / `to_folded` / `to_speedscope`. The SWO path feeds hardware PC samples into the same `Profile`.
 - SWO: `probe::start_swo` uses probe-rs `setup_tracing` (probe receiver, TPIU, ITM, DWT exception trace, vendor pin mux) and then adds PC sampling via `cortex_m::PcSamplePeriod`. It saves DEMCR, DWT_CTRL, ITM_TCR and ITM_TER for `stop_swo` to restore. The TPIU and the STM32 DBGMCU `TRACE_IOEN` setting are left configured. Raw bytes go to `itm::Timeline` (wraps `itm::Decoder`), then to `swv::analyze`.
 - ETM pipeline: raw bytes → `tpiu::Deframer` (`new()` waits for a full sync `FF FF FF 7F` and is used for SWO and trace ports; `frame_aligned()` is for ETB/TMC dumps) → `tpiu::split_by_id` → `etmv3::Decoder` (waits for A-sync; packet format from `etmv3::Config::from_registers(ETMCR, ETMIDR, ETMCCER)`) → `etm_stats::analyze`. `probe::start_etm` = `start_swo` with the formatter + `etm::start` (ETMv3 programming sequence with stall, saves and restores registers). ETMv3 atoms are **per instruction**, not per branch. Turning atoms into an instruction trace needs a Thumb-2 decoder plus the ELF; that's not written yet.
+- ETMv4 (Cortex-M7, ARMv8-M) has a parallel set of modules: `etm4` (registers and programming) and `etmv4` (packet decoder). `etmv4::Config::from_registers(TRCIDR0, TRCIDR1, TRCIDR2, TRCIDR8, TRCCONFIGR)`; `etm_stats::analyze_v4`. In ETMv4 an atom is a P0 (branch-type) element, not an instruction. ETMv4 exception "numbers" are ETM types: use `etmv4::cortex_m_exception` (IRQ0–7 = 16–23, IRQn ≥ 8 = 0x200 + n, 0x18–0x1A = debug halt / lazy FP / lockup).
+- On-chip buffer path (`probe::start_etm_buffer`/`stop_etm_buffer`):
+  1. `discover_all` walks every MEM-AP's ROM table. Components carry `ap`; access them with `probe::ap_memory(session, ap)`.
+  2. Set DEMCR.TRCENA.
+  3. `tmc::start_circular` (formatter on).
+  4. `funnel::enable_all` on every funnel except `SWO_ONLY_FUNNELS`: the H7 SWTF must stay off when SWO isn't read, or backpressure stalls the trace bus.
+  5. Start the ETM (`etm` or `etm4`, chosen by DEVARCH).
+  6. Stop restores everything in reverse order. TMC data is frame-aligned, so use `Deframer::frame_aligned`.
+- The ETMv4 decoder was written by a subagent from OpenCSD and checked against `v7m_svc_vector` and `v8m_svc_vector` `.ppl` listings (exact), plus `nmi_partial_exec`. The packet quirks it copied from OpenCSD are documented in `etmv4.rs`.
 - The ETM decoder is written from Arm's OpenCSD (`decoder/source/etmv3/trc_pkt_proc_etmv3_impl.cpp`, BSD-3). orbuculum's `traceDecoder_etm35.c` has bugs (8-bit info byte tested against 32-bit masks, unshifted standard-format address bytes), so don't use it as the reference.
 - `itm::Decoder::after_sync()` discards bytes until the first sync pattern. Captures start with TPIU-reconfiguration noise and mid-packet bytes, which decode into plausible phantom packets (fake stimulus ports, a fake PendSV), so don't decode before sync by default. `Timeline::finish()` returns packets after the last timestamp instead of timing them, because their time is unknown.
 
@@ -64,6 +74,11 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
   - **The ETM is silent while DBGMCU_CR.TRACE_MODE = async (SWO).** Setting a synchronous mode (`0xA7`/`0xE7`) made it emit, but the TPIU then stops driving SWO. So ETM over SWO is not possible on STM32F4, even though the TPIU formatter does run over SWO: ITM arrives framed on ID 13, and SysTick timing checks out exactly.
   - The 64-pin F411RE has no PE2–PE6 trace pins (from ST's LQFP64 pinout as remembered; not checked against the datasheet), so this board can't capture ETM even with a probe.
   - TPIU full syncs over SWO are rare (about 1 per second), so frame decode starts late.
+- STM32H7 (from probe-rs's `vendor/st/sequences/stm32h7.rs`; no board yet):
+  - Debug components are on AP2: DBGMCU `0xE00E1000`, SWTF `0xE00E4000`, CSTF (feeds ETF + TPIU) `0xE00F3000`. CPU components (ETM `0xE0041000`) are on AP0.
+  - probe-rs enables the D1/D3 debug clocks and TRACECK on attach only when the chip is known, so pass `--chip`.
+  - The ETF is 4 KB. The NUCLEO-H743ZI2 is obsolete; the NUCLEO-H753ZI (same RM0433 silicon plus crypto) is the board to use.
+  - None of the H7 path (TMC, funnels, ETMv4 programming, multi-AP discovery) has run on hardware yet; it's tested only against `FakeMemory`.
 - Validation data: OpenCSD's `decoder/tests/snapshots/TC2/cstrace.bin` is a frame-aligned ETB dump. It holds ETMv3 (Cortex-A7, cycle-accurate, standard branch encoding, 64-bit timestamps) on IDs 0x10–0x12, with register values in `device_*.ini`. All three decode with zero invalid packets. Building OpenCSD to diff against its packet lister was blocked by the permission system, so ask the user first if you want that comparison.
 
 ## Validating profiles
@@ -73,8 +88,6 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
 ## Roadmap
 
 Next:
-- ETB/TMC buffer readout (the no-probe ETM path on chips that have a buffer).
-- Instruction-level reconstruction: a Thumb-2 decoder, then walking atoms through the ELF code.
-- ETMv4 if the next board is a Cortex-M7 or ARMv8-M part.
-
-The user's current boards can't capture ETM, so which of these comes first depends on the hardware they get.
+- Bring up the H7 path on a NUCLEO-H753ZI (the user is buying one).
+- Instruction-level reconstruction: a Thumb-2 decoder, then walking atoms through the ELF code. OpenCSD's ETMv4 snapshots include code bytes and expected instruction ranges.
+- Plain CoreSight ETB readout.

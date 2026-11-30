@@ -246,6 +246,10 @@ pub struct Component {
     pub id: ComponentId,
     /// Nesting depth: 0 for the top-level ROM table.
     pub depth: usize,
+    /// Index of the MEM-AP the component is reached through. SoCs such as
+    /// the STM32H7 put the CPU's components and the system trace components
+    /// (funnels, trace buffers) behind different access ports.
+    pub ap: u8,
 }
 
 /// Read the ID registers of the component at `base`.
@@ -295,9 +299,19 @@ pub fn read_component_id(mem: &mut impl TargetMemory, base: u64) -> Result<Optio
 /// Entries whose component cannot be read are skipped rather than aborting the
 /// walk, since vendors sometimes list components that are powered down.
 pub fn walk_rom_table(mem: &mut impl TargetMemory, base: u64) -> Result<Vec<Component>> {
+    walk_rom_table_on_ap(mem, base, 0)
+}
+
+/// [`walk_rom_table`] for a ROM table behind access port `ap`; the
+/// components found are tagged with it.
+pub fn walk_rom_table_on_ap(
+    mem: &mut impl TargetMemory,
+    base: u64,
+    ap: u8,
+) -> Result<Vec<Component>> {
     let mut found = Vec::new();
     let mut visited = HashSet::new();
-    walk(mem, base & !0xFFF, 0, &mut found, &mut visited)?;
+    walk(mem, base & !0xFFF, 0, ap, &mut found, &mut visited)?;
     Ok(found)
 }
 
@@ -305,6 +319,7 @@ fn walk(
     mem: &mut impl TargetMemory,
     base: u64,
     depth: usize,
+    ap: u8,
     found: &mut Vec<Component>,
     visited: &mut HashSet<u64>,
 ) -> Result<()> {
@@ -322,7 +337,7 @@ fn walk(
         Err(e) => return Err(e),
     };
     let is_table = id.kind() == ComponentKind::RomTable;
-    found.push(Component { id, depth });
+    found.push(Component { id, depth, ap });
     if !is_table {
         return Ok(());
     }
@@ -337,7 +352,7 @@ fn walk(
         }
         let offset = i64::from((entry & 0xFFFF_F000) as i32);
         let child = (base as i64).wrapping_add(offset) as u64 & 0xFFFF_FFFF;
-        walk(mem, child, depth + 1, found, visited)?;
+        walk(mem, child, depth + 1, ap, found, visited)?;
     }
     Ok(())
 }

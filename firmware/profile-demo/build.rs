@@ -7,8 +7,10 @@ fn main() {
         include_bytes!("memory/f411re.x")
     } else if env::var_os("CARGO_FEATURE_L031K6").is_some() {
         include_bytes!("memory/l031k6.x")
+    } else if env::var_os("CARGO_FEATURE_H753ZI").is_some() {
+        include_bytes!("memory/h753zi.x")
     } else {
-        panic!("enable a board feature: f411re or l031k6 (or use `cargo f411re` / `cargo l031k6`)");
+        panic!("enable a board feature: f411re, l031k6 or h753zi (or use `cargo f411re` etc.)");
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("memory.x"), memory).unwrap();

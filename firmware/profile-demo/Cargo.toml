@@ -12,6 +12,7 @@ publish = false
 [features]
 f411re = []
 l031k6 = []
+h753zi = []
 
 [dependencies]
 cortex-m-rt = "0.7"

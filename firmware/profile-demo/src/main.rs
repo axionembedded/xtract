@@ -5,7 +5,7 @@
 //!   17% `work_light` (slightly less in total, for the SysTick handler).
 //! - Takes a SysTick exception at 1 kHz, so SWO exception trace should show
 //!   1000 SysTick entries per second, one every `CPU_HZ / 1000` cycles.
-//! - On boards with an ITM (F411RE), writes the loop count to stimulus port 1
+//! - On boards with an ITM (F411RE, H753ZI), writes the loop count to stimulus port 1
 //!   every iteration and a text line to port 0 about once a second. Nothing is
 //!   written unless a debugger has enabled the ITM and the port.
 
@@ -18,9 +18,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use cortex_m_rt::{entry, exception};
 use panic_halt as _;
 
-/// Core clock after reset: HSI on the F411, MSI (2.097 MHz) on the L031.
+/// Core clock after reset: HSI on the F411 (16 MHz) and H753 (64 MHz), MSI
+/// (2.097 MHz) on the L031.
 #[cfg(feature = "f411re")]
 const CPU_HZ: u32 = 16_000_000;
+#[cfg(feature = "h753zi")]
+const CPU_HZ: u32 = 64_000_000;
 #[cfg(feature = "l031k6")]
 const CPU_HZ: u32 = 2_097_000;
 
@@ -82,7 +85,7 @@ fn start_systick() {
 }
 
 /// Minimal ITM stimulus port output (ARMv7-M only).
-#[cfg(feature = "f411re")]
+#[cfg(any(feature = "f411re", feature = "h753zi"))]
 mod itm {
     use super::*;
     use core::ptr::read_volatile;
@@ -144,16 +147,16 @@ mod itm {
 #[entry]
 fn main() -> ! {
     start_systick();
-    #[cfg_attr(not(feature = "f411re"), allow(unused_variables, unused_mut))]
+    #[cfg_attr(feature = "l031k6", allow(unused_variables, unused_mut))]
     let mut iteration = 0u32;
-    #[cfg_attr(not(feature = "f411re"), allow(unused_variables, unused_mut))]
+    #[cfg_attr(feature = "l031k6", allow(unused_variables, unused_mut))]
     let mut last_report = 0u32;
     loop {
         work_heavy();
         work_medium();
         work_light();
 
-        #[cfg(feature = "f411re")]
+        #[cfg(any(feature = "f411re", feature = "h753zi"))]
         {
             iteration = iteration.wrapping_add(1);
             itm::write_u32(1, iteration);

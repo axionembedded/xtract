@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use xtract::coresight::ComponentKind;
 use xtract::cortex_m::PcSamplePeriod;
-use xtract::discover::{self, PathStatus};
+use xtract::discover::PathStatus;
 use xtract::itm::Timeline;
 use xtract::probe::SwoSettings;
 use xtract::probe::{self, ConnectOptions};
@@ -82,13 +82,20 @@ enum Command {
 struct EtmArgs {
     #[command(flatten)]
     target: TargetArgs,
-    /// Trace clock in Hz: the core clock (HCLK) on Cortex-M.
+    /// Where trace goes: `buffer` is the on-chip trace buffer (TMC/ETF; no
+    /// trace probe needed, keeps the most recent trace), `swo` is SWO through
+    /// the TPIU formatter. `auto` picks the buffer if the target has one.
+    #[arg(long, value_enum, default_value_t = Sink::Auto)]
+    sink: Sink,
+    /// Trace clock in Hz (the core clock, HCLK). Required for SWO; also
+    /// used to time ITM data.
     #[arg(long)]
-    clock: u32,
+    clock: Option<u32>,
     /// SWO baud rate; must divide --clock evenly.
     #[arg(long, default_value_t = 2_000_000)]
     baud: u32,
-    /// How long to capture, in seconds.
+    /// How long to capture (SWO) or to let the target run before reading
+    /// the buffer, in seconds.
     #[arg(long, default_value_t = 2.0)]
     duration: f64,
     /// Let the ETM drop trace when its FIFO fills instead of stalling the
@@ -110,11 +117,19 @@ struct EtmArgs {
     /// (an ETB/TMC buffer dump) rather than a TPIU stream.
     #[arg(long, requires = "input")]
     frame_aligned: bool,
+    /// With --input: the file is the ETM's own byte stream, without
+    /// formatter frames (a single-source capture).
+    #[arg(long, requires = "input", conflicts_with = "frame_aligned")]
+    unformatted: bool,
     /// With --input: the ETM's ETMCR,ETMIDR,ETMCCER register values (hex),
     /// which set the packet format. Defaults to a Cortex-M4 ETM as xtract
     /// configures it.
     #[arg(long, requires = "input", value_parser = parse_etm_regs)]
     etm_regs: Option<xtract::etmv3::Config>,
+    /// With --input, for an ETMv4 stream: TRCIDR0,TRCIDR1,TRCIDR2,TRCIDR8,TRCCONFIGR
+    /// (hex), which set the packet format.
+    #[arg(long, requires = "input", conflicts_with = "etm_regs", value_parser = parse_etm4_regs)]
+    etm4_regs: Option<xtract::etm4::Registers>,
     /// ETM trace ID in the TPIU stream.
     #[arg(long, default_value_t = 2)]
     etm_id: u8,
@@ -128,6 +143,13 @@ struct EtmArgs {
     /// Number of functions to print.
     #[arg(long, default_value_t = 20)]
     top: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Sink {
+    Auto,
+    Swo,
+    Buffer,
 }
 
 #[derive(Args)]
@@ -292,15 +314,23 @@ fn info(target: &TargetArgs) -> Result<()> {
     if chip != probe::GENERIC_CHIP {
         println!("Chip:   {chip}");
     }
-    let (mut mem, rom_base) = probe::system_memory(&mut session)?;
-    let caps = discover::discover(&mut mem, rom_base)?;
+    let caps = probe::discover_all(&mut session)?;
+    let multi_ap = caps
+        .components
+        .iter()
+        .any(|c| c.ap != caps.components[0].ap);
 
     if let Some(cpu) = caps.cpu {
         println!("Core:   {cpu}");
     }
-    println!("\nCoreSight components (ROM table at {rom_base:#010x}):");
+    println!("\nCoreSight components:");
+    let mut last_ap = None;
     for c in &caps.components {
-        let indent = "  ".repeat(c.depth + 1);
+        if multi_ap && last_ap != Some(c.ap) {
+            println!("  AP {}:", c.ap);
+            last_ap = Some(c.ap);
+        }
+        let indent = "  ".repeat(c.depth + 1 + usize::from(multi_ap));
         let designer = c.id.designer().map_or("?".into(), |d| d.to_string());
         println!(
             "{indent}{:#010x}  {}  [{designer} part {:#05x}]",
@@ -475,8 +505,20 @@ fn capture_swo(
     Ok(raw)
 }
 
+/// Trace bytes plus what is needed to decode them.
+struct Captured {
+    raw: Vec<u8>,
+    /// `raw` is the ETM stream itself, with no formatter frames.
+    unformatted: bool,
+    /// Frame-aligned buffer contents rather than a TPIU stream with syncs.
+    frame_aligned: bool,
+    etm_id: u8,
+    itm_id: Option<u8>,
+    format: probe::EtmFormat,
+}
+
 fn etm(args: &EtmArgs) -> Result<()> {
-    use xtract::{etm_stats, etmv3, tpiu};
+    use xtract::{etm_stats, etmv3, etmv4};
 
     let symbols = match &args.elf {
         Some(path) => Some(SymbolTable::from_elf(
@@ -485,78 +527,86 @@ fn etm(args: &EtmArgs) -> Result<()> {
         None => None,
     };
 
-    let (raw, etm_id, itm_id, config) = match &args.input {
-        Some(path) => {
-            let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            let config = args.etm_regs.unwrap_or_default();
-            (raw, args.etm_id, args.itm_id, config)
-        }
+    let captured = match &args.input {
+        Some(path) => Captured {
+            raw: std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+            unformatted: args.unformatted,
+            frame_aligned: args.frame_aligned,
+            etm_id: args.etm_id,
+            itm_id: Some(args.itm_id),
+            format: match args.etm4_regs {
+                Some(regs) => probe::EtmFormat::V4(regs),
+                None => probe::EtmFormat::V3(args.etm_regs.unwrap_or_default()),
+            },
+        },
         None => capture_etm(args)?,
     };
     if let Some(path) = &args.save_raw {
-        std::fs::write(path, &raw)?;
+        std::fs::write(path, &captured.raw)?;
         eprintln!("Wrote {}", path.display());
     }
 
-    let mut deframer = if args.frame_aligned {
-        tpiu::Deframer::frame_aligned()
+    let streams = if captured.unformatted {
+        println!("ETM stream: {} bytes (unformatted)", captured.raw.len());
+        std::collections::BTreeMap::from([(captured.etm_id, captured.raw.clone())])
     } else {
-        tpiu::Deframer::new()
+        deframe(&captured)?
     };
-    let mut bytes = Vec::new();
-    deframer.feed(&raw, &mut bytes);
-    let stats = deframer.stats();
-    let streams = tpiu::split_by_id(&bytes);
-    println!(
-        "TPIU: {} bytes, {} frames, {} full syncs ({} bytes before the first)",
-        raw.len(),
-        stats.frames,
-        stats.full_syncs,
-        stats.unsynced_bytes
-    );
-    for (id, stream) in &streams {
-        let what = if *id == etm_id {
-            " (ETM)"
-        } else if *id == itm_id {
-            " (ITM)"
-        } else {
-            ""
-        };
-        println!("  ID {id}{what}: {} bytes", stream.len());
-    }
-    if stats.frames == 0 {
-        anyhow::bail!(
-            "no TPIU frames in the capture; is the formatter enabled? \
-             (use --frame-aligned for ETB/TMC buffer dumps)"
-        );
-    }
-
-    let etm_bytes = streams.get(&etm_id).map_or(&[][..], Vec::as_slice);
-    let mut decoder = etmv3::Decoder::new(config);
-    let mut packets = Vec::new();
-    decoder.feed(etm_bytes, &mut packets);
-    if !decoder.is_synced() {
-        if etm_bytes.is_empty() && args.input.is_none() {
+    let etm_bytes = streams.get(&captured.etm_id).map_or(&[][..], Vec::as_slice);
+    let (report, synced, skipped) = match captured.format {
+        probe::EtmFormat::V3(config) => {
+            let mut decoder = etmv3::Decoder::new(config);
+            let mut packets = Vec::new();
+            decoder.feed(etm_bytes, &mut packets);
+            (
+                etm_stats::analyze(&packets),
+                decoder.is_synced(),
+                decoder.skipped_bytes(),
+            )
+        }
+        probe::EtmFormat::V4(r) => {
+            let config = etmv4::Config::from_registers(r.idr0, r.idr1, r.idr2, r.idr8, r.configr);
+            let mut decoder = etmv4::Decoder::new(config);
+            let mut packets = Vec::new();
+            decoder.feed(etm_bytes, &mut packets);
+            (
+                etm_stats::analyze_v4(&packets),
+                decoder.is_synced(),
+                decoder.skipped_bytes(),
+            )
+        }
+    };
+    if !synced {
+        if etm_bytes.is_empty() && args.input.is_none() && !captured.frame_aligned {
             anyhow::bail!(
                 "the ETM sent no data. Some chips only route ETM output to the parallel \
                  trace port: on STM32F4 the ETM stays silent unless DBGMCU TRACE_MODE \
                  selects synchronous trace, which disables SWO. Capturing ETM on such \
-                 chips needs a parallel trace probe."
+                 chips needs a parallel trace probe or an on-chip trace buffer."
             );
         }
         anyhow::bail!("no ETM A-sync in {} bytes of ETM data", etm_bytes.len());
     }
-    let report = etm_stats::analyze(&packets);
 
+    let atoms = if report.atoms_are_instructions {
+        format!(
+            "{} instructions ({} executed, {} condition failed)",
+            report.atoms(),
+            report.executed,
+            report.condition_failed
+        )
+    } else {
+        format!(
+            "{} branch-type elements ({} taken, {} not taken)",
+            report.atoms(),
+            report.executed,
+            report.condition_failed
+        )
+    };
     println!(
-        "\nETM: {} instructions ({} executed, {} condition failed), \
-         {} branch addresses, {} I-syncs; skipped {} bytes before A-sync",
-        report.instructions(),
-        report.executed,
-        report.condition_failed,
+        "\nETM: {atoms}, {} branch addresses, {} sync points; skipped {skipped} bytes before A-sync",
         report.branches(),
         report.isyncs.len(),
-        decoder.skipped_bytes()
     );
     let kinds: Vec<_> = report
         .packets
@@ -567,6 +617,9 @@ fn etm(args: &EtmArgs) -> Result<()> {
     if let Some(n) = report.packets.get("Invalid") {
         println!("  warning: {n} invalid packets; the decode may be misaligned");
     }
+    if report.overflows > 0 {
+        println!("  warning: {} overflows; trace was lost", report.overflows);
+    }
     let name = |addr: u32| -> String {
         symbols.as_ref().and_then(|s| s.lookup(addr)).map_or_else(
             || format!("{addr:#010x}"),
@@ -574,14 +627,17 @@ fn etm(args: &EtmArgs) -> Result<()> {
         )
     };
     if let Some(&first) = report.isyncs.first() {
-        println!("  first I-sync at {}", name(first));
+        println!("  first sync point at {}", name(first));
     }
-    if !report.exceptions.is_empty() {
-        let list: Vec<_> = report
+    if !report.exceptions.is_empty() || report.other_exceptions > 0 {
+        let mut list: Vec<_> = report
             .exceptions
             .iter()
             .map(|(n, c)| format!("{} x{c}", swv::exception_name(*n)))
             .collect();
+        if report.other_exceptions > 0 {
+            list.push(format!("other x{}", report.other_exceptions));
+        }
         println!("  exception entries: {}", list.join(", "));
     }
 
@@ -603,38 +659,152 @@ fn etm(args: &EtmArgs) -> Result<()> {
         }
     }
 
-    if let Some(itm) = streams.get(&itm_id) {
+    if let (Some(itm), Some(hz)) = (
+        captured.itm_id.and_then(|id| streams.get(&id)),
+        args.clock.map(f64::from),
+    ) {
         let mut timeline = Timeline::after_sync();
         let mut itm_packets = Vec::new();
         timeline.feed(itm, &mut itm_packets);
         timeline.finish();
         if timeline.decoder().is_synced() {
             println!("\nITM (same capture):");
-            let hz = f64::from(args.clock);
             print_swv(&swv::analyze(&itm_packets, hz), hz, itm.len());
         }
     }
     Ok(())
 }
 
-fn parse_etm_regs(s: &str) -> Result<xtract::etmv3::Config, String> {
-    let regs: Vec<u32> = s
-        .split(',')
+/// Split a formatted capture into per-source streams, printing a summary.
+fn deframe(captured: &Captured) -> Result<std::collections::BTreeMap<u8, Vec<u8>>> {
+    use xtract::tpiu;
+    let mut deframer = if captured.frame_aligned {
+        tpiu::Deframer::frame_aligned()
+    } else {
+        tpiu::Deframer::new()
+    };
+    let mut bytes = Vec::new();
+    deframer.feed(&captured.raw, &mut bytes);
+    let stats = deframer.stats();
+    let streams = tpiu::split_by_id(&bytes);
+    println!(
+        "{} {} bytes, {} frames{}",
+        if captured.frame_aligned {
+            "Buffer:"
+        } else {
+            "TPIU:"
+        },
+        captured.raw.len(),
+        stats.frames,
+        if captured.frame_aligned {
+            String::new()
+        } else {
+            format!(
+                ", {} full syncs ({} bytes before the first)",
+                stats.full_syncs, stats.unsynced_bytes
+            )
+        }
+    );
+    for (id, stream) in &streams {
+        let what = if *id == captured.etm_id {
+            " (ETM)"
+        } else if Some(*id) == captured.itm_id {
+            " (ITM)"
+        } else {
+            ""
+        };
+        println!("  ID {id}{what}: {} bytes", stream.len());
+    }
+    if stats.frames == 0 {
+        anyhow::bail!(
+            "no formatter frames in the capture; is the formatter enabled? \
+             (use --frame-aligned for ETB/TMC buffer dumps)"
+        );
+    }
+
+    Ok(streams)
+}
+
+fn parse_hex_list(s: &str) -> Result<Vec<u32>, String> {
+    s.split(',')
         .map(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16))
         .collect::<Result<_, _>>()
-        .map_err(|e| e.to_string())?;
-    match regs.as_slice() {
+        .map_err(|e| e.to_string())
+}
+
+fn parse_etm_regs(s: &str) -> Result<xtract::etmv3::Config, String> {
+    match parse_hex_list(s)?.as_slice() {
         [cr, idr, ccer] => Ok(xtract::etmv3::Config::from_registers(*cr, *idr, *ccer)),
         _ => Err("expected three hex values: ETMCR,ETMIDR,ETMCCER".into()),
     }
 }
 
-/// Capture ETM + ITM over SWO. Returns the raw TPIU stream, the ETM and ITM
-/// trace IDs, and the ETM packet format.
-fn capture_etm(args: &EtmArgs) -> Result<(Vec<u8>, u8, u8, xtract::etmv3::Config)> {
+fn parse_etm4_regs(s: &str) -> Result<xtract::etm4::Registers, String> {
+    match parse_hex_list(s)?.as_slice() {
+        &[idr0, idr1, idr2, idr8, configr] => Ok(xtract::etm4::Registers {
+            idr0,
+            idr1,
+            idr2,
+            idr8,
+            configr,
+            traceidr: 0,
+        }),
+        _ => Err("expected five hex values: TRCIDR0,TRCIDR1,TRCIDR2,TRCIDR8,TRCCONFIGR".into()),
+    }
+}
+
+/// Capture from the target into the chosen sink.
+fn capture_etm(args: &EtmArgs) -> Result<Captured> {
     let mut session = args.target.connect()?;
+    let use_buffer = match args.sink {
+        Sink::Buffer => true,
+        Sink::Swo => false,
+        Sink::Auto => probe::discover_all(&mut session)?.has(xtract::coresight::ComponentKind::Tmc),
+    };
+    if use_buffer {
+        capture_etm_buffer(args, &mut session)
+    } else {
+        capture_etm_swo(args, &mut session)
+    }
+}
+
+fn capture_etm_buffer(args: &EtmArgs, session: &mut probe::probe_rs::Session) -> Result<Captured> {
+    let settings = probe::BufferSettings {
+        trace_id: args.etm_id,
+        branch_output: args.branch_output,
+    };
+    let capture = probe::start_etm_buffer(session, &settings).context("starting ETM trace")?;
+    eprintln!(
+        "Tracing into the {}-byte on-chip buffer for {:.1} s (it keeps the most recent trace)...",
+        capture.buffer_bytes, args.duration
+    );
+    std::thread::sleep(Duration::from_secs_f64(args.duration));
+    let data = probe::stop_etm_buffer(session, &capture).context("reading the trace buffer")?;
+    eprintln!(
+        "Read {} bytes{}",
+        data.data.len(),
+        if data.wrapped {
+            " (buffer wrapped: older trace was overwritten)"
+        } else {
+            ""
+        }
+    );
+    Ok(Captured {
+        raw: data.data,
+        unformatted: false,
+        frame_aligned: true,
+        etm_id: capture.etm_id,
+        itm_id: None,
+        format: capture.format,
+    })
+}
+
+fn capture_etm_swo(args: &EtmArgs, session: &mut probe::probe_rs::Session) -> Result<Captured> {
+    let clock = args
+        .clock
+        .context("--clock is required to capture over SWO")?;
     let swo = SwoSettings {
-        trace_clock_hz: args.clock,
+        trace_clock_hz: clock,
         baud: args.baud,
         pc_sampling: None,
         tpiu_formatting: true,
@@ -645,7 +815,7 @@ fn capture_etm(args: &EtmArgs) -> Result<(Vec<u8>, u8, u8, xtract::etmv3::Config
         branch_output: args.branch_output,
         ..Default::default()
     };
-    let capture = probe::start_etm(&mut session, &swo, &etm).context("starting ETM trace")?;
+    let capture = probe::start_etm(session, &swo, &etm).context("starting ETM trace")?;
     eprintln!(
         "Capturing ETM over SWO at {} baud for {:.1} s{}...",
         args.baud,
@@ -662,14 +832,21 @@ fn capture_etm(args: &EtmArgs) -> Result<(Vec<u8>, u8, u8, xtract::etmv3::Config
         if start.elapsed().as_secs_f64() >= args.duration {
             break Ok(());
         }
-        match probe::read_swo(&mut session) {
+        match probe::read_swo(session) {
             Ok(data) => raw.extend_from_slice(&data),
             Err(e) => break Err(e),
         }
     };
-    probe::stop_etm(&mut session, capture).context("stopping ETM trace")?;
+    probe::stop_etm(session, capture).context("stopping ETM trace")?;
     result.context("reading SWO")?;
-    Ok((raw, capture.etm_id, capture.itm_id, capture.decoder))
+    Ok(Captured {
+        raw,
+        unformatted: false,
+        frame_aligned: false,
+        etm_id: capture.etm_id,
+        itm_id: Some(capture.itm_id),
+        format: probe::EtmFormat::V3(capture.decoder),
+    })
 }
 
 fn print_swv(report: &SwvReport, hz: f64, bytes: usize) {
