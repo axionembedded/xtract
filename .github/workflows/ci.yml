@@ -1,0 +1,187 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Not RUSTFLAGS: a global RUSTFLAGS would override the firmware's
+  # .cargo/config.toml rustflags (the -Tlink.x linker script). Warnings are
+  # denied per job instead.
+
+jobs:
+  # Docs-only gate. Branch protection requires the jobs below BY NAME, so they
+  # must always run and report a green context: skipping a required job (via
+  # `paths-ignore` or a job-level `if:`) leaves its context unreported and
+  # blocks the PR forever. Instead this job classifies the diff and every heavy
+  # step downstream is guarded on `needs.changes.outputs.code == 'true'`.
+  # Non-PR events (push to main, manual dispatch) always run fully.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        name: Classify diff (docs-only vs code)
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "Event ${{ github.event_name }} -> full run"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base='${{ github.event.pull_request.base.sha }}'
+          head='${{ github.event.pull_request.head.sha }}'
+          files="$(git diff --name-only "$base" "$head")"
+          echo "Changed files:"
+          echo "$files"
+          # Docs-only == every changed path ends in .md or is LICENSE.
+          # An empty diff also forces a full run, to be safe.
+          nondoc="$(echo "$files" | grep -vE '\.md$|^LICENSE$' || true)"
+          if [ -z "$files" ] || [ -n "$nondoc" ]; then
+            echo "Non-docs changes present -> full run"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs-only change -> heavy steps skipped"
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    needs: changes
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: needs.changes.outputs.code == 'true'
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - name: cargo fmt (host workspace)
+        if: needs.changes.outputs.code == 'true'
+        run: cargo fmt --all --check
+      - name: cargo fmt (firmware)
+        if: needs.changes.outputs.code == 'true'
+        working-directory: firmware/profile-demo
+        run: cargo fmt --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    needs: changes
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: needs.changes.outputs.code == 'true'
+      - name: Install libudev (hidapi, via probe-rs)
+        if: needs.changes.outputs.code == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: clippy-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: clippy-${{ runner.os }}-
+      - name: cargo clippy
+        if: needs.changes.outputs.code == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: changes
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: needs.changes.outputs.code == 'true'
+      - name: Install libudev (hidapi, via probe-rs)
+        if: needs.changes.outputs.code == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-
+      - name: cargo test
+        if: needs.changes.outputs.code == 'true'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --workspace
+      - name: cargo doc (library API)
+        if: needs.changes.outputs.code == 'true'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        # The CLI crate's binary is also named `xtract` (doc output would
+        # collide) and its doc comments are clap help text, not API docs.
+        run: cargo doc -p xtract --no-deps
+
+  no-probe:
+    name: Library without probe-rs
+    runs-on: ubuntu-latest
+    needs: changes
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: needs.changes.outputs.code == 'true'
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: cargo test --no-default-features
+        if: needs.changes.outputs.code == 'true'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test -p xtract --no-default-features
+
+  firmware:
+    name: Firmware (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    needs: changes
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: f411re
+            target: thumbv7em-none-eabihf
+          - board: l031k6
+            target: thumbv6m-none-eabi
+          - board: h753zi
+            target: thumbv7em-none-eabihf
+    defaults:
+      run:
+        working-directory: firmware/profile-demo
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: needs.changes.outputs.code == 'true'
+      - name: Install toolchain
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.target }}
+          rustup default stable
+      - name: Build
+        if: needs.changes.outputs.code == 'true'
+        run: cargo ${{ matrix.board }}
+      - name: Clippy
+        if: needs.changes.outputs.code == 'true'
+        run: cargo clippy --release --features ${{ matrix.board }} --target ${{ matrix.target }} --target-dir target/${{ matrix.board }} -- -D warnings
