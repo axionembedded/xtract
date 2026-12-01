@@ -3,6 +3,7 @@ name = "xtract"
 description = "Extract trace and profiling data from Arm Cortex-M targets for host-side visualization"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

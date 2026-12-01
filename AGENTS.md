@@ -112,6 +112,15 @@ Next:
 - Code that touches target registers and has only run against `FakeMemory` must say so (in the doc comment, commit message and PR) until it has run on hardware.
 - Boards on the bench can be reflashed by other work. If SWO is garbled or every sample is `[unknown]`, check what is in flash before debugging xtract.
 
+### Rust version and dependencies
+
+- The MSRV is `rust-version` in the root `Cargo.toml` (1.89, set by probe-rs 0.32), and CI's Test job runs the tests on it. Raise it only when a dependency or a language feature needs it, and say why in the commit; the declared version must be one CI has tested.
+- Firmware builds never use `RUSTFLAGS`: it would replace `.cargo/config.toml`'s `-Tlink.x`. CI fails the firmware build on any `warning` line in its log instead.
+
+### Changelog
+
+- Every user-visible change adds an entry under `## [Unreleased]` in `CHANGELOG.md` (Keep a Changelog), in the same PR.
+
 ### Style
 
 - `cargo fmt` defaults; clippy with `-D warnings` (CI enforces both).
@@ -124,6 +133,7 @@ Next:
 | Anything | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` |
 | `xtract/` public API or doc comments | `RUSTDOCFLAGS="-D warnings" cargo doc -p xtract --no-deps` |
 | `xtract/` outside `probe.rs` | `cargo test -p xtract --no-default-features` |
+| `Cargo.toml` dependencies or newer language features | `cargo +1.89 test --workspace` (the MSRV) |
 | `firmware/` | `cargo f411re`, `cargo l031k6`, `cargo h753zi`, and clippy for each board with `-- -D warnings` |
 | Code that drives hardware (`probe.rs`, `sampler`, SWO, ETM, TMC, funnel) | Run it on the boards against `profile-demo` and check the known answers above |
 | A packet decoder | The OpenCSD snapshot tests (part of `cargo test`) must still match exactly |

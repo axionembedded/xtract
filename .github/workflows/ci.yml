@@ -34,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
       - id: filter
         name: Classify diff (docs-only vs code)
@@ -66,6 +67,8 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         if: needs.changes.outputs.code == 'true'
+        with:
+          persist-credentials: false
       - name: Install toolchain
         if: needs.changes.outputs.code == 'true'
         run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
@@ -73,7 +76,7 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: cargo fmt --all --check
       - name: cargo fmt (firmware)
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && !cancelled()
         working-directory: firmware/profile-demo
         run: cargo fmt --check
 
@@ -84,9 +87,15 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         if: needs.changes.outputs.code == 'true'
-      - name: Install libudev (hidapi, via probe-rs)
+        with:
+          persist-credentials: false
+      # hidapi (via probe-rs) builds against libudev. The action retries and
+      # falls back to other mirrors when the runner's apt mirror stalls.
+      - name: Install libudev
         if: needs.changes.outputs.code == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libudev-dev
       - name: Install toolchain
         if: needs.changes.outputs.code == 'true'
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
@@ -110,12 +119,27 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         if: needs.changes.outputs.code == 'true'
-      - name: Install libudev (hidapi, via probe-rs)
+        with:
+          persist-credentials: false
+      # hidapi (via probe-rs) builds against libudev. The action retries and
+      # falls back to other mirrors when the runner's apt mirror stalls.
+      - name: Install libudev
         if: needs.changes.outputs.code == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
-      - name: Install toolchain
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libudev-dev
+      - name: Install toolchains (stable and MSRV)
+        id: toolchain
         if: needs.changes.outputs.code == 'true'
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$msrv"
+          rustup toolchain install "$msrv" --profile minimal
+          echo "msrv=$msrv" >> "$GITHUB_OUTPUT"
+          rustc --version
+          rustc "+$msrv" --version
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: needs.changes.outputs.code == 'true'
         with:
@@ -131,12 +155,15 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo test --workspace
       - name: cargo doc (library API)
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && !cancelled()
         env:
           RUSTDOCFLAGS: -D warnings
         # The CLI crate's binary is also named `xtract` (doc output would
         # collide) and its doc comments are clap help text, not API docs.
         run: cargo doc -p xtract --no-deps
+      - name: cargo test on MSRV (${{ steps.toolchain.outputs.msrv }})
+        if: needs.changes.outputs.code == 'true' && !cancelled()
+        run: cargo "+${{ steps.toolchain.outputs.msrv }}" test --workspace
 
   no-probe:
     name: Library without probe-rs
@@ -145,6 +172,8 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         if: needs.changes.outputs.code == 'true'
+        with:
+          persist-credentials: false
       - name: Install toolchain
         if: needs.changes.outputs.code == 'true'
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -174,14 +203,21 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         if: needs.changes.outputs.code == 'true'
+        with:
+          persist-credentials: false
       - name: Install toolchain
         if: needs.changes.outputs.code == 'true'
         run: |
           rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.target }}
           rustup default stable
+      # Not RUSTFLAGS="-D warnings": it would replace .cargo/config.toml's
+      # -Tlink.x. Warnings are caught from the build log instead.
       - name: Build
         if: needs.changes.outputs.code == 'true'
-        run: cargo ${{ matrix.board }}
+        run: |
+          set -o pipefail
+          cargo ${{ matrix.board }} 2>&1 | tee "$RUNNER_TEMP/build.log"
+          if grep -q '^warning' "$RUNNER_TEMP/build.log"; then exit 1; fi
       - name: Clippy
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && !cancelled()
         run: cargo clippy --release --features ${{ matrix.board }} --target ${{ matrix.target }} --target-dir target/${{ matrix.board }} -- -D warnings
