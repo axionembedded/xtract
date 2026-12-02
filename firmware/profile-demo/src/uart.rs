@@ -1,4 +1,5 @@
-//! PC sampling over the ST-LINK virtual COM port, with `xtract-target`.
+//! PC sampling and events over the ST-LINK virtual COM port, with
+//! `xtract-target`.
 //!
 //! TIM2 interrupts every `SAMPLE_PERIOD` cycles and records the interrupted
 //! PC; the USART wired to the Nucleo's ST-LINK virtual COM port sends the
@@ -10,6 +11,7 @@
 
 use super::CPU_HZ;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, Ordering};
 use xtract_target::stm32::Usart;
 
 const BAUD: u32 = 115_200;
@@ -24,6 +26,7 @@ mod board {
     /// USART2: PA2 (AF7) is wired to the ST-LINK VCP.
     pub static UART: super::Usart = super::Usart::v1(0x4000_4400);
     pub const VECTORS: usize = 39;
+    pub use xtract_target::cycle_counter::read as timestamp;
 
     pub unsafe fn enable_clocks_and_pins() {
         const RCC: usize = 0x4002_3800;
@@ -36,6 +39,7 @@ mod board {
             super::set_field(GPIOA, 2 * 2, 2, 0b10); // MODER2 = alternate
             super::set_field(GPIOA + 0x20, 2 * 4, 4, 7); // AFRL2 = AF7
         }
+        xtract_target::cycle_counter::enable();
     }
 }
 
@@ -48,6 +52,39 @@ mod board {
     /// USART2: PA2 (AF4) is wired to the ST-LINK VCP.
     pub static UART: super::Usart = super::Usart::v2(0x4000_4400);
     pub const VECTORS: usize = 29;
+
+    /// Core cycles from SysTick, since ARMv6-M has no cycle counter:
+    /// milliseconds times the reload, plus how far SysTick has counted down.
+    /// Correct with interrupts masked too, when a SysTick interrupt that has
+    /// wrapped the counter is still pending, as long as interrupts aren't
+    /// masked for a whole period: a second wrap would be lost.
+    pub fn timestamp() -> u32 {
+        use core::ptr::read_volatile;
+        use core::sync::atomic::Ordering;
+        const PERIOD: u32 = super::CPU_HZ / 1000;
+        const SYST_CVR: *const u32 = 0xE000_E018 as *const u32;
+        const ICSR: *const u32 = 0xE000_ED04 as *const u32;
+        const PENDSTSET: u32 = 1 << 26;
+        loop {
+            let ticks = crate::TICKS.load(Ordering::Relaxed);
+            // SAFETY: architected SysTick and SCB registers.
+            let (ticks_now, current) = unsafe {
+                let current = read_volatile(SYST_CVR);
+                if read_volatile(ICSR) & PENDSTSET != 0 {
+                    // Wrapped, handler not run yet: count that millisecond and
+                    // re-read, since the first read may predate the wrap.
+                    (ticks + 1, read_volatile(SYST_CVR))
+                } else {
+                    (ticks, current)
+                }
+            };
+            if crate::TICKS.load(Ordering::Relaxed) == ticks {
+                return ticks_now
+                    .wrapping_mul(PERIOD)
+                    .wrapping_add(PERIOD - 1 - current);
+            }
+        }
+    }
 
     pub unsafe fn enable_clocks_and_pins() {
         const RCC: usize = 0x4002_1000;
@@ -73,6 +110,7 @@ mod board {
     /// USART3: PD8 (AF7) is wired to the ST-LINK VCP.
     pub static UART: super::Usart = super::Usart::v2(0x4000_4800);
     pub const VECTORS: usize = 40;
+    pub use xtract_target::cycle_counter::read as timestamp;
 
     pub unsafe fn enable_clocks_and_pins() {
         const RCC: usize = 0x5802_4400;
@@ -85,6 +123,7 @@ mod board {
             super::set_field(GPIOD, 8 * 2, 2, 0b10); // MODER8 = alternate
             super::set_field(GPIOD + 0x24, 0, 4, 7); // AFRH8 = AF7
         }
+        xtract_target::cycle_counter::enable();
     }
 }
 
@@ -148,6 +187,59 @@ static __INTERRUPTS: [unsafe extern "C" fn(); board::VECTORS] = {
     vectors
 };
 
+/// Event IDs (name them on the host with `--event-name 0=work_heavy` and
+/// so on).
+const SPAN_HEAVY: u8 = 0;
+const SPAN_MEDIUM: u8 = 1;
+const SPAN_LIGHT: u8 = 2;
+const EVENT_SECOND: u8 = 3;
+/// Calibration spans: 10, 20 and 30 loop iterations with interrupts masked.
+/// The longest, with its two events, must stay under one SysTick period
+/// (2097 cycles on the L031, where the events alone take about 1400).
+const SPAN_CALIBRATION: [u8; 3] = [4, 5, 6];
+
+/// One loop of work, with spans around each function every 8th time.
+pub fn work_with_spans() {
+    static LOOPS: AtomicU32 = AtomicU32::new(0);
+    let loops = LOOPS.load(Ordering::Relaxed);
+    LOOPS.store(loops.wrapping_add(1), Ordering::Relaxed);
+    if loops.is_multiple_of(8) {
+        xtract_target::span(SPAN_HEAVY, super::work_heavy);
+        xtract_target::span(SPAN_MEDIUM, super::work_medium);
+        xtract_target::span(SPAN_LIGHT, super::work_light);
+        for (i, &id) in SPAN_CALIBRATION.iter().enumerate() {
+            masked(|| xtract_target::span(id, || super::busy(10 * (i as u32 + 1))));
+        }
+    } else {
+        super::work_heavy();
+        super::work_medium();
+        super::work_light();
+    }
+}
+
+/// Run `f` with interrupts masked. Called from thread mode with interrupts
+/// enabled, so it re-enables them unconditionally.
+fn masked(f: impl FnOnce()) {
+    // SAFETY: masking interrupts briefly; no memory is touched.
+    unsafe { core::arch::asm!("cpsid i", options(nostack, preserves_flags)) };
+    f();
+    // SAFETY: interrupts were enabled before.
+    unsafe { core::arch::asm!("cpsie i", options(nostack, preserves_flags)) };
+}
+
+/// Called from SysTick with the new tick count.
+pub fn on_tick(ticks: u32) {
+    // A countdown rather than `ticks % 1000`: ARMv6-M has no divide.
+    static UNTIL_EVENT: AtomicU32 = AtomicU32::new(1000);
+    let left = UNTIL_EVENT.load(Ordering::Relaxed) - 1;
+    if left == 0 {
+        xtract_target::event(EVENT_SECOND, ticks);
+        UNTIL_EVENT.store(1000, Ordering::Relaxed);
+    } else {
+        UNTIL_EVENT.store(left, Ordering::Relaxed);
+    }
+}
+
 /// Start sampling: USART first, then TIM2.
 pub fn start() {
     // SAFETY: this firmware owns these peripherals, and sampling isn't
@@ -159,6 +251,7 @@ pub fn start() {
             xtract_target::Config {
                 clock_hz: CPU_HZ,
                 sample_period: SAMPLE_PERIOD,
+                timestamp: Some(board::timestamp),
             },
             || board::UART.kick(),
         );
