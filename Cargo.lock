@@ -1471,6 +1471,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "xtract-target",
 ]
 
 [[package]]
@@ -1481,8 +1482,13 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "serialport",
  "xtract",
 ]
+
+[[package]]
+name = "xtract-target"
+version = "0.1.0"
 
 [[package]]
 name = "yaml_serde"

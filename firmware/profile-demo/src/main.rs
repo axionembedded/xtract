@@ -7,7 +7,12 @@
 //!   1000 SysTick entries per second, one every `CPU_HZ / 1000` cycles.
 //! - On boards with an ITM (F411RE, H753ZI), writes the loop count to stimulus port 1
 //!   every iteration and a text line to port 0 about once a second. Nothing is
-//!   written unless a debugger has enabled the ITM and the port.
+//!   written unless a debugger has enabled the ITM and the port. The `uart`
+//!   build leaves the ITM alone: ITM and DEMCR settings survive a system
+//!   reset, and a stale setup with nothing draining SWO makes the writes block.
+//! - With the `uart` feature, samples its own PC about 1000 times a second
+//!   (500 on the L031) and streams the samples over the ST-LINK virtual COM
+//!   port for `xtract serial`. See `uart.rs`.
 
 #![no_std]
 #![no_main]
@@ -29,6 +34,9 @@ const CPU_HZ: u32 = 2_097_000;
 
 /// Loop iterations per unit of work.
 const UNIT: u32 = 2_000;
+
+#[cfg(feature = "uart")]
+mod uart;
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -85,7 +93,7 @@ fn start_systick() {
 }
 
 /// Minimal ITM stimulus port output (ARMv7-M only).
-#[cfg(any(feature = "f411re", feature = "h753zi"))]
+#[cfg(all(any(feature = "f411re", feature = "h753zi"), not(feature = "uart")))]
 mod itm {
     use super::*;
     use core::ptr::read_volatile;
@@ -147,16 +155,24 @@ mod itm {
 #[entry]
 fn main() -> ! {
     start_systick();
-    #[cfg_attr(feature = "l031k6", allow(unused_variables, unused_mut))]
+    #[cfg(feature = "uart")]
+    uart::start();
+    #[cfg_attr(
+        any(feature = "l031k6", feature = "uart"),
+        allow(unused_variables, unused_mut)
+    )]
     let mut iteration = 0u32;
-    #[cfg_attr(feature = "l031k6", allow(unused_variables, unused_mut))]
+    #[cfg_attr(
+        any(feature = "l031k6", feature = "uart"),
+        allow(unused_variables, unused_mut)
+    )]
     let mut last_report = 0u32;
     loop {
         work_heavy();
         work_medium();
         work_light();
 
-        #[cfg(any(feature = "f411re", feature = "h753zi"))]
+        #[cfg(all(any(feature = "f411re", feature = "h753zi"), not(feature = "uart")))]
         {
             iteration = iteration.wrapping_add(1);
             itm::write_u32(1, iteration);

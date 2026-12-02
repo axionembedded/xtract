@@ -2,7 +2,7 @@
 
 A free, open-source tool and Rust library for extracting execution data from Arm Cortex-M targets so it can be visualized on the host after the code has run.
 
-xtract talks to the target through a debug probe (via [probe-rs](https://probe.rs)). It doesn't need any code on the target.
+xtract talks to the target through a debug probe (via [probe-rs](https://probe.rs)). It doesn't need any code on the target. Without a probe, firmware that uses the small `xtract-target` crate can stream PC samples over a UART instead.
 
 ## What works today
 
@@ -12,6 +12,7 @@ xtract talks to the target through a debug probe (via [probe-rs](https://probe.r
 | Trace capability discovery | Working | Any SWD probe |
 | ITM/DWT over SWO | Working | Probe with SWO capture (ST-LINK/V2-1 and later); ARMv7-M or later |
 | ETM instruction trace (ETMv3, ETMv4) | Decoders working; capture depends on the chip | An on-chip trace buffer (e.g. STM32H7), or a parallel trace probe and trace pins |
+| PC sampling over a UART (no probe) | Working | `xtract-target` in the firmware, a timer and a UART; any Cortex-M |
 
 Tested on NUCLEO-F411RE (Cortex-M4) and NUCLEO-L031K6 (Cortex-M0+) through their on-board ST-LINK/V2-1.
 
@@ -109,15 +110,46 @@ Both decoders were checked against Arm's OpenCSD test snapshots:
 - ETMv3: TC2, three Cortex-A7 ETMs, about 19,500 packets with no invalid ones.
 - ETMv4: Cortex-M7 and ARMv8-M SVC traces matched OpenCSD's packet listings exactly, and a Cortex-M33 NMI trace decoded cleanly.
 
+### Without a debug probe
+
+`xtract serial` profiles a target that has no debug session, from PC samples the firmware sends over a UART. The firmware uses the `xtract-target` crate (`no_std`, ARMv6-M and later):
+
+- A timer interrupt records the PC it interrupted. `xtract_target::pc_sampler!` defines the handler.
+- The samples are batched into checksummed frames and queued in a 512-byte buffer, which the UART's transmit interrupt drains. `xtract_target::stm32::Usart` drives STM32 USARTs.
+- Sampling never blocks. When the UART falls behind, whole frames are dropped and xtract reports how many samples were lost.
+- The firmware sets up the clocks, pins and vectors. `firmware/profile-demo/src/uart.rs` is a complete example for three Nucleo boards.
+
+```sh
+cd firmware/profile-demo && cargo f411re-uart      # flash target/f411re-uart/.../profile-demo
+xtract serial --port /dev/serial/by-id/usb-STMicroelectronics_STM32_STLink_<serial>-if02 \
+    --elf target/f411re-uart/thumbv7em-none-eabihf/release/profile-demo --duration 10
+```
+
+```
+Target: CPUID 0x410fc241, 16000000 Hz core clock, sampling every 16001 cycles (999.9 Hz)
+19936 samples over 19.94 s of target time; 0 dropped (0.0%), 0 bad frames, 0 target restarts
+
+ samples       %  function
+    9950  49.91%  profile_demo::work_heavy
+    6639  33.30%  profile_demo::work_medium
+    3330  16.70%  profile_demo::work_light
+      13   0.07%  SysTick
+```
+
+- On a Nucleo, the ST-LINK's virtual COM port carries the UART. The ST-LINK only acts as a USB serial adapter there; nothing attaches to the debug port. Any 3.3 V USB-UART adapter works too.
+- At 115200 baud the link carries about 2,000 samples per second (about 5 bytes per sample).
+- The sampler only sees code it can interrupt, so give its timer the highest priority. Handlers at the same or a higher priority never appear in the profile.
+- Sample times are target time: the sample number times the sampling period. `--save-raw` and `--input` save and decode captures, and `--perfetto`, `--speedscope` and `--folded` work as with `sample`.
+
 ### Exports
 
 | Flag | Commands | Format | Open with |
 |---|---|---|---|
-| `--perfetto out.json` | `sample`, `swo`, `etm` (ITM part) | Chrome trace-event JSON with tracks for exceptions (nested spans), the function each PC sample landed in, ITM port 0 text lines, other ITM port writes, and overflows | [ui.perfetto.dev](https://ui.perfetto.dev), `chrome://tracing` |
+| `--perfetto out.json` | `sample`, `serial`, `swo`, `etm` (ITM part) | Chrome trace-event JSON with tracks for exceptions (nested spans), the function each PC sample landed in, ITM port 0 text lines, other ITM port writes, and overflows | [ui.perfetto.dev](https://ui.perfetto.dev), `chrome://tracing` |
 | `--packets out.jsonl` | `swo`, `etm` | One JSON object per decoded packet: `{"stream", "ticks", "seconds", "packet": {"type", "data"}}` for ITM, `{"stream", "index", "packet"}` for ETM | `jq`, pandas, scripts |
-| `--speedscope out.json` | `sample`, `swo` | Time-ordered sampled profile | [speedscope.app](https://www.speedscope.app) |
-| `--folded out.txt` | `sample`, `swo` | Folded stacks (`function count`) | flamegraph.pl, inferno, speedscope |
-| `--save-raw out.bin` | `swo`, `etm` | The bytes as captured (ITM stream, TPIU frames, or trace buffer contents) | xtract `--input`, OpenCSD, orbuculum |
+| `--speedscope out.json` | `sample`, `serial`, `swo` | Time-ordered sampled profile | [speedscope.app](https://www.speedscope.app) |
+| `--folded out.txt` | `sample`, `serial`, `swo` | Folded stacks (`function count`) | flamegraph.pl, inferno, speedscope |
+| `--save-raw out.bin` | `serial`, `swo`, `etm` | The bytes as captured (UART stream, ITM stream, TPIU frames, or trace buffer contents) | xtract `--input`, OpenCSD, orbuculum |
 
 ETM packets carry no time in the current capture setups, so ETM data goes to `--packets` but not onto the Perfetto timeline.
 
@@ -137,6 +169,7 @@ Both are statistical: they show where time goes, not exact control flow.
 
 - `xtract/`: the library. Hardware access goes through the `TargetMemory` trait; probe-rs support is behind the default `probe` feature.
 - `xtract-cli/`: the `xtract` command.
+- `xtract-target/`: the `no_std` firmware crate for probe-less sampling, and the wire format it shares with the host.
 - `firmware/profile-demo/`: test firmware with known answers (3:2:1 time split, 1 kHz SysTick, ITM output), used to check results against hardware.
 
 ### Test firmware
@@ -149,6 +182,8 @@ cargo f411re    # NUCLEO-F411RE -> target/f411re/thumbv7em-none-eabihf/release/p
 cargo l031k6    # NUCLEO-L031K6 -> target/l031k6/thumbv6m-none-eabi/release/profile-demo
 cargo h753zi    # NUCLEO-H753ZI -> target/h753zi/thumbv7em-none-eabihf/release/profile-demo
 ```
+
+Each alias has a `-uart` variant (`cargo f411re-uart` and so on, output under `target/<board>-uart/`) that also streams PC samples over the ST-LINK virtual COM port for `xtract serial`. It samples at 1 kHz (500 Hz on the L031) and leaves the ITM alone.
 
 Flash the ELF with any tool, for example `probe-rs download --chip <chip> <elf>` or OpenOCD's `program <elf> verify reset exit`. Then pass the same ELF to xtract's `--elf`.
 

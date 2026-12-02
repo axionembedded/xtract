@@ -13,10 +13,14 @@ publish = false
 f411re = []
 l031k6 = []
 h753zi = []
+# Stream PC samples over the ST-LINK virtual COM port with xtract-target,
+# for `xtract serial` (no debug session needed).
+uart = ["dep:xtract-target", "cortex-m-rt/device"]
 
 [dependencies]
 cortex-m-rt = "0.7"
 panic-halt = "1"
+xtract-target = { path = "../../xtract-target", optional = true }
 
 [profile.release]
 debug = true

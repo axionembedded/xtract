@@ -5,11 +5,11 @@ file, so there is one source of truth; edit this file, not the shim.
 
 ## What this is
 
-xtract extracts execution data (trace, PC samples) from Arm Cortex-M targets through a debug probe, so it can be visualized on the host after the code has run. It runs entirely on the host through probe-rs and needs no target-side code. It is a Rust rewrite of an earlier C prototype; the C code (ETMv3/ETB register headers, STM32CubeIDE example) is in git history before the rewrite.
+xtract extracts execution data (trace, PC samples) from Arm Cortex-M targets through a debug probe, so it can be visualized on the host after the code has run. It runs entirely on the host through probe-rs and needs no target-side code. For targets without a probe attached, the `xtract-target` firmware crate streams PC samples over a UART to `xtract serial`. It is a Rust rewrite of an earlier C prototype; the C code (ETMv3/ETB register headers, STM32CubeIDE example) is in git history before the rewrite.
 
 ## Commands
 
-Host workspace (root `Cargo.toml`: crates `xtract` and `xtract-cli`):
+Host workspace (root `Cargo.toml`: crates `xtract`, `xtract-cli` and `xtract-target`; `xtract-target` is `no_std` but its protocol and ring buffer are tested on the host):
 
 ```sh
 cargo build
@@ -31,7 +31,10 @@ cd firmware/profile-demo
 cargo f411re    # -> target/f411re/thumbv7em-none-eabihf/release/profile-demo
 cargo l031k6    # -> target/l031k6/thumbv6m-none-eabi/release/profile-demo
 cargo h753zi    # -> target/h753zi/thumbv7em-none-eabihf/release/profile-demo (no board yet)
+cargo f411re-uart   # also l031k6-uart, h753zi-uart: PC samples over the ST-LINK VCP -> target/<board>-uart/...
 ```
+
+Read a `-uart` build with `xtract serial --port /dev/serial/by-id/usb-STMicroelectronics_STM32_STLink_<probe serial>-if02 --elf <elf>`.
 
 Flash with OpenOCD (`probe-rs` CLI isn't installed). Use `stlink-dap.cfg` with `dapdirect_swd`: the default HLA transport can't do AP-level operations.
 
@@ -60,6 +63,8 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
 - The ETMv4 decoder was written by a subagent from OpenCSD and checked against `v7m_svc_vector` and `v8m_svc_vector` `.ppl` listings (exact), plus `nmi_partial_exec`. The packet quirks it copied from OpenCSD are documented in `etmv4.rs`.
 - The ETM decoder is written from Arm's OpenCSD (`decoder/source/etmv3/trc_pkt_proc_etmv3_impl.cpp`, BSD-3). orbuculum's `traceDecoder_etm35.c` has bugs (8-bit info byte tested against 32-bit masks, unshifted standard-format address bytes), so don't use it as the reference.
 - Exports live in `export.rs`. JSON lines (`ItmRecord`, `EtmRecord`) serialize the packet enums directly: they derive `serde::Serialize` with `#[serde(tag = "type", content = "data")]`, so adding a packet variant changes the JSON schema. `Perfetto` builds Chrome trace-event JSON; times are µs from the first packet, with tracks as fixed `tid`s.
+- Probe-less sampling: `xtract-target` (firmware, `no_std`) and `xtract::serial` (host) share `xtract_target::protocol`: frames are `COBS(kind, payload, Fletcher-16) 0x00`, a header (CPUID, clock, sample period) about once a second, and batches of 8 PCs numbered by sampling interrupt. Sample time is the sample number times the period, and gaps in the numbers are drops. `pc_sampler!` emits an assembly trampoline (ARMv6-M compatible) that picks MSP or PSP from EXC_RETURN and tail-calls Rust with the stacked frame (PC is word 6). The ring buffer is SPSC with only atomic load and store (ARMv6-M has no CAS): the sampling interrupt is the only producer and the UART interrupt the only consumer. Changing the frame format means bumping `protocol::VERSION`.
+- profile-demo's `uart` feature turns on cortex-m-rt's `device` feature and defines `__INTERRUPTS` itself (no PAC); `build.rs` writes an empty `device.x`. TIM2 samples at `CPU_HZ / SAMPLE_HZ + 1` cycles, one more than a multiple of the SysTick period, so it doesn't alias with SysTick.
 - `itm::Decoder::after_sync()` discards bytes until the first sync pattern. Captures start with TPIU-reconfiguration noise and mid-packet bytes, which decode into plausible phantom packets (fake stimulus ports, a fake PendSV), so don't decode before sync by default. `Timeline::finish()` returns packets after the last timestamp instead of timing them, because their time is unknown.
 
 ## Hardware facts
@@ -78,6 +83,9 @@ Verified on the boards unless a bullet says otherwise.
   - **The ETM is silent while DBGMCU_CR.TRACE_MODE = async (SWO).** Setting a synchronous mode (`0xA7`/`0xE7`) made it emit, but the TPIU then stops driving SWO. So ETM over SWO is not possible on STM32F4, even though the TPIU formatter does run over SWO: ITM arrives framed on ID 13, and SysTick timing checks out exactly.
   - The 64-pin F411RE has no PE2–PE6 trace pins (from ST's LQFP64 pinout as remembered; not checked against the datasheet), so this board can't capture ETM even with a probe.
   - TPIU full syncs over SWO are rare (about 1 per second), so frame decode starts late.
+- **ITM, TPIU and DEMCR settings survive a system reset** (debug power domain). A stale ITM setup from an earlier debug session, with nothing draining SWO, made profile-demo's ITM writes crawl, so `main` took 80% of the samples. Clearing the ITM enable underneath firmware that was already polling a stimulus port hung it until reset. The `uart` build therefore skips the ITM writes. A power cycle clears all of this.
+- Nucleo ST-LINK virtual COM ports: USART2 on PA2 (AF7) on the F411RE, USART2 on PA2 (AF4) on the L031K6, USART3 on PD8 (AF7) on the H753ZI (the H753 one is from UM2407, untested). The ST-LINK buffers VCP data while the port is closed and delivers it in a burst on open, so `xtract serial` discards the first 250 ms.
+- `xtract serial` on the boards (115200 baud): the F411 at 1 kHz gives the 3:2:1 split exactly, 0 drops, and target time that matches wall time. SysTick shows up at 0.07% once its priority is below the sampler's. The UART interrupt never shows up on the F411: it's started by the sampler and clocked from the same 16 MHz, so it phase-locks with the sampling interrupt. On the L031 (500 Hz, 2.1 MHz MSI) the UART interrupt takes 11% of the samples.
 - STM32H7 (from probe-rs's `vendor/st/sequences/stm32h7.rs`; no board yet):
   - Debug components are on AP2: DBGMCU `0xE00E1000`, SWTF `0xE00E4000`, CSTF (feeds ETF + TPIU) `0xE00F3000`. CPU components (ETM `0xE0041000`) are on AP0.
   - probe-rs enables the D1/D3 debug clocks and TRACECK on attach only when the chip is known, so pass `--chip`.
@@ -92,6 +100,7 @@ Verified on the boards unless a bullet says otherwise.
 ## Roadmap
 
 Next:
+- Probe-less capture, the next steps: ITM/DWT over SWO into a USB-UART adapter (firmware programs the TPIU, or the ST SWO component and SWTF on the H7; needs an adapter), and dumping the H7's ETF over a UART. A dithered sampling period would also stop the sampler phase-locking with its own UART interrupt.
 - Bring up the H7 path on a NUCLEO-H753ZI (the maintainer is getting one).
 - Instruction-level reconstruction: a Thumb-2 decoder, then walking atoms through the ELF code. OpenCSD's ETMv4 snapshots include code bytes and expected instruction ranges.
 - Plain CoreSight ETB readout.
@@ -134,6 +143,6 @@ Next:
 | `xtract/` public API or doc comments | `RUSTDOCFLAGS="-D warnings" cargo doc -p xtract --no-deps` |
 | `xtract/` outside `probe.rs` | `cargo test -p xtract --no-default-features` |
 | `Cargo.toml` dependencies or newer language features | `cargo +1.89 test --workspace` (the MSRV) |
-| `firmware/` | `cargo f411re`, `cargo l031k6`, `cargo h753zi`, and clippy for each board with `-- -D warnings` |
-| Code that drives hardware (`probe.rs`, `sampler`, SWO, ETM, TMC, funnel) | Run it on the boards against `profile-demo` and check the known answers above |
+| `firmware/` or `xtract-target/` | `cargo f411re`, `cargo l031k6`, `cargo h753zi` and their `-uart` variants, and clippy for each with `-- -D warnings` |
+| Code that drives hardware (`probe.rs`, `sampler`, SWO, ETM, TMC, funnel, `xtract-target`) | Run it on the boards against `profile-demo` (the `-uart` build for `xtract-target`) and check the known answers above |
 | A packet decoder | The OpenCSD snapshot tests (part of `cargo test`) must still match exactly |

@@ -1,7 +1,7 @@
 # Changelog
 
-All notable changes to xtract (the `xtract` library and the `xtract-cli`
-command). The format follows
+All notable changes to xtract (the `xtract` library, the `xtract-cli`
+command and the `xtract-target` firmware crate). The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates follow
 [Semantic Versioning](https://semver.org/) (before 1.0, a minor version bump may
 break the API).
@@ -29,8 +29,18 @@ Nothing is released yet. Everything below is on `main`.
   (`--save-raw`).
 - Test firmware with known answers (`firmware/profile-demo`) for the
   NUCLEO-F411RE, NUCLEO-L031K6 and NUCLEO-H753ZI.
+- Profiling without a debug probe: the `xtract-target` crate (`no_std`) samples
+  the PC from a timer interrupt in the firmware and streams the samples over a
+  UART, and `xtract serial` reads them from a serial port (such as a Nucleo's
+  ST-LINK virtual COM port) into the same profiles and exports as
+  `xtract sample`. Samples are timed by the target's sampling period, and
+  samples the target dropped because the UART couldn't keep up are counted.
+  profile-demo's `uart` builds (`cargo f411re-uart` and so on) use it.
 
 ### Known limitations
+
+- `xtract serial` has run on the NUCLEO-F411RE and NUCLEO-L031K6. The
+  NUCLEO-H753ZI wiring in profile-demo's `uart` build is untested.
 
 - The on-chip trace buffer and ETMv4 capture paths (written for the
   STM32H7) have run only against simulated registers, not hardware.

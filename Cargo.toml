@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["xtract", "xtract-cli"]
+members = ["xtract", "xtract-cli", "xtract-target"]
 # Test firmware is cross-compiled for Cortex-M and has its own workspace.
 exclude = ["firmware"]
 

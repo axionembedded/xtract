@@ -14,6 +14,9 @@ fn main() {
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("memory.x"), memory).unwrap();
+    // cortex-m-rt's `device` feature (enabled by `uart`) includes device.x.
+    // src/uart.rs defines the interrupt vectors itself, so it's empty.
+    fs::write(out.join("device.x"), "").unwrap();
     println!("cargo:rustc-link-search={}", out.display());
     println!("cargo:rerun-if-changed=memory");
 }
