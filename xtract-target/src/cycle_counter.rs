@@ -46,7 +46,6 @@ pub fn enable() -> bool {
 /// Read the cycle counter.
 #[cfg(target_arch = "arm")]
 pub fn read() -> u32 {
-    // SAFETY: DWT_CYCCNT is always readable on ARMv7-M and later.
     unsafe { core::ptr::read_volatile(regs::DWT_CYCCNT) }
 }
 
