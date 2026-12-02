@@ -27,6 +27,9 @@ Nothing is released yet. Everything below is on `main`.
 - Exports: Perfetto timelines (`--perfetto`), decoded packets as JSON lines
   (`--packets`), speedscope and folded-stack profiles, and raw captures
   (`--save-raw`).
+  ITM overflows are process-wide markers in the Perfetto timeline, so they
+  appear inside the firmware's track group rather than on a separate unnamed
+  track.
 - Test firmware with known answers (`firmware/profile-demo`) for the
   NUCLEO-F411RE, NUCLEO-L031K6 and NUCLEO-H753ZI.
 - Profiling without a debug probe: the `xtract-target` crate (`no_std`) samples
