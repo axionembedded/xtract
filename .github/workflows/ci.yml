@@ -160,7 +160,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         # The CLI crate's binary is also named `xtract` (doc output would
         # collide) and its doc comments are clap help text, not API docs.
-        run: cargo doc -p xtract --no-deps
+        run: cargo doc -p xtract -p xtract-target --no-deps
       - name: cargo test on MSRV (${{ steps.toolchain.outputs.msrv }})
         if: needs.changes.outputs.code == 'true' && !cancelled()
         run: cargo "+${{ steps.toolchain.outputs.msrv }}" test --workspace
@@ -221,3 +221,14 @@ jobs:
       - name: Clippy
         if: needs.changes.outputs.code == 'true' && !cancelled()
         run: cargo clippy --release --features ${{ matrix.board }} --target ${{ matrix.target }} --target-dir target/${{ matrix.board }} -- -D warnings
+      # The `uart` variant streams PC samples with xtract-target, which this
+      # also cross-compiles (its interrupt trampoline is assembly).
+      - name: Build (uart)
+        if: needs.changes.outputs.code == 'true' && !cancelled()
+        run: |
+          set -o pipefail
+          cargo ${{ matrix.board }}-uart 2>&1 | tee "$RUNNER_TEMP/build-uart.log"
+          if grep -q '^warning' "$RUNNER_TEMP/build-uart.log"; then exit 1; fi
+      - name: Clippy (uart)
+        if: needs.changes.outputs.code == 'true' && !cancelled()
+        run: cargo clippy --release --features ${{ matrix.board }},uart --target ${{ matrix.target }} --target-dir target/${{ matrix.board }}-uart -- -D warnings
