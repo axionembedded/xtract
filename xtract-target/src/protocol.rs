@@ -34,6 +34,8 @@
 //!
 //! This module has no target-specific code; the host decoder uses it too.
 
+#![forbid(unsafe_code)]
+
 /// Frame kind: a [`Header`].
 pub const KIND_HEADER: u8 = 0x01;
 /// Frame kind: PC samples.
@@ -77,6 +79,7 @@ pub struct Header {
 }
 
 impl Header {
+    /// Whether the target sends timestamps ([`FLAG_TIMESTAMPS`]).
     pub fn has_timestamps(&self) -> bool {
         self.flags & FLAG_TIMESTAMPS != 0
     }
@@ -98,8 +101,11 @@ pub enum EventKind {
 pub struct Event {
     /// Counts events (all IDs), wrapping at 2^16.
     pub seq: u16,
+    /// The target's 32-bit core cycle count when the event happened.
     pub timestamp: u32,
+    /// Chosen by the firmware; `xtract serial --event-name` names it.
     pub id: u8,
+    /// A point in time, or the start or end of a span.
     pub kind: EventKind,
     /// The value of an [`EventKind::Instant`]; `None` for spans.
     pub value: Option<u32>,
@@ -108,17 +114,24 @@ pub struct Event {
 /// A decoded frame body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frame<'a> {
+    /// Describes the target; repeated about every 128 frames.
     Header(Header),
     /// `pcs` holds little-endian `u32` PCs; see [`Frame::pcs`].
     PcSamples {
+        /// The first sample's number, counting sampling interrupts.
         seq: u32,
+        /// The core cycle count at the first sample (0 without timestamps).
         timestamp: u32,
+        /// The PCs, 4 bytes each.
         pcs: &'a [u8],
     },
+    /// A timestamped event.
     Event(Event),
     /// A kind this version doesn't know.
     Unknown {
+        /// The frame kind byte.
         kind: u8,
+        /// The frame body after the kind byte.
         payload: &'a [u8],
     },
 }
