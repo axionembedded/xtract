@@ -113,10 +113,13 @@ impl Perfetto {
         }));
     }
 
-    fn instant(&mut self, tid: u32, name: &str, ts: f64, global: bool, args: Value) {
+    /// A marker on track `tid`, or with `process_wide`, on the process as a
+    /// whole. Perfetto puts global-scope (`"g"`) instants on a separate
+    /// unnamed track, so process scope is used instead.
+    fn instant(&mut self, tid: u32, name: &str, ts: f64, process_wide: bool, args: Value) {
         self.events.push(json!({
             "ph": "i", "pid": PID, "tid": tid, "name": name, "ts": ts,
-            "s": if global { "g" } else { "t" }, "args": args,
+            "s": if process_wide { "p" } else { "t" }, "args": args,
         }));
     }
 
@@ -374,7 +377,7 @@ mod tests {
         assert_eq!(events_named(&v, "42")[0]["args"]["value"], 42);
         assert!(has_track(&v, "ITM port 1"));
         assert!(has_track(&v, "ITM port 0 (text)"));
-        assert_eq!(events_named(&v, "ITM overflow (data lost)")[0]["s"], "g");
+        assert_eq!(events_named(&v, "ITM overflow (data lost)")[0]["s"], "p");
     }
 
     #[test]
