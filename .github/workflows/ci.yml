@@ -232,3 +232,11 @@ jobs:
       - name: Clippy (uart)
         if: needs.changes.outputs.code == 'true' && !cancelled()
         run: cargo clippy --release --features ${{ matrix.board }},uart --target ${{ matrix.target }} --target-dir target/${{ matrix.board }}-uart -- -D warnings
+      # Clippy above lints only profile-demo's own code, and the workspace
+      # Clippy job builds for the host, where xtract-target's Arm-only code
+      # (inline assembly, debug registers) is compiled out. Lint the crate
+      # itself for this board's target.
+      - name: Clippy (xtract-target)
+        if: needs.changes.outputs.code == 'true' && !cancelled()
+        working-directory: .
+        run: cargo clippy -p xtract-target --target ${{ matrix.target }} -- -D warnings

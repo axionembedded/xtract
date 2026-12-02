@@ -42,6 +42,10 @@ Nothing is released yet. Everything below is on `main`.
   context. `xtract serial` prints per-ID counts, intervals and span durations,
   puts events on the Perfetto timeline next to the PC samples, and writes them
   as JSON lines with `--packets`. Event IDs are named with `--event-name`.
+- `xtract-target` documents every public item and enforces it with
+  `#![deny(missing_docs)]`. Every `unsafe` block must carry a `SAFETY` comment
+  (`clippy::undocumented_unsafe_blocks`), and `xtract_target::protocol`, which
+  the host shares, contains no `unsafe` code at all (`#![forbid(unsafe_code)]`).
 
 ### Known limitations
 

@@ -56,6 +56,8 @@
 //! frames are dropped and the host reports the gap; nothing ever blocks.
 
 #![no_std]
+#![deny(missing_docs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod cycle_counter;
 pub mod protocol;

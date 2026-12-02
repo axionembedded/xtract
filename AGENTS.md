@@ -75,6 +75,7 @@ openocd -f interface/stlink-dap.cfg -c "adapter serial <SERIAL>" -c "transport s
     - The UART interrupt consumes from the ring lock-free (atomic load and store only, since ARMv6-M has no CAS).
     - The header is encoded once in `start` and only copied after that. Encoding it in the critical section put about 1,500 cycles into whichever span it landed in.
   - **Format changes** mean bumping `protocol::VERSION`.
+  - **Lints.** The crate denies `missing_docs` and `clippy::undocumented_unsafe_blocks`, and `protocol` forbids `unsafe_code`. Host clippy compiles the Arm-only code out and profile-demo's clippy doesn't lint its dependencies, so CI's firmware job also runs `cargo clippy -p xtract-target --target <thumb target>`.
 - profile-demo's `uart` feature turns on cortex-m-rt's `device` feature and defines `__INTERRUPTS` itself (no PAC); `build.rs` writes an empty `device.x`. TIM2 samples at `CPU_HZ / SAMPLE_HZ + 1` cycles, one more than a multiple of the SysTick period, so it doesn't alias with SysTick. Timestamps come from `DWT_CYCCNT` on the F411 and H753, and on the L031 from SysTick (ticks times the period, plus how far the counter has gone down, counting a pending wrap).
 - `itm::Decoder::after_sync()` discards bytes until the first sync pattern. Captures start with TPIU-reconfiguration noise and mid-packet bytes, which decode into plausible phantom packets (fake stimulus ports, a fake PendSV), so don't decode before sync by default. `Timeline::finish()` returns packets after the last timestamp instead of timing them, because their time is unknown.
 
@@ -170,6 +171,6 @@ Next:
 | `xtract/` public API or doc comments | `RUSTDOCFLAGS="-D warnings" cargo doc -p xtract --no-deps` |
 | `xtract/` outside `probe.rs` | `cargo test -p xtract --no-default-features` |
 | `Cargo.toml` dependencies or newer language features | `cargo +1.89 test --workspace` (the MSRV) |
-| `firmware/` or `xtract-target/` | `cargo f411re`, `cargo l031k6`, `cargo h753zi` and their `-uart` variants, and clippy for each with `-- -D warnings` |
+| `firmware/` or `xtract-target/` | `cargo f411re`, `cargo l031k6`, `cargo h753zi` and their `-uart` variants, and clippy for each with `-- -D warnings`; `cargo clippy -p xtract-target --target thumbv6m-none-eabi -- -D warnings` (and `thumbv7em-none-eabihf`) |
 | Code that drives hardware (`probe.rs`, `sampler`, SWO, ETM, TMC, funnel, `xtract-target`) | Run it on the boards against `profile-demo` (the `-uart` build for `xtract-target`) and check the known answers above |
 | A packet decoder | The OpenCSD snapshot tests (part of `cargo test`) must still match exactly |
