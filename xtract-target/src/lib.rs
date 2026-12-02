@@ -29,6 +29,12 @@
 //! 16 MHz and 115200 baud, and took 11% of the samples on an STM32L031 at
 //! 2.1 MHz.
 //!
+//! To measure the true overhead, sample the same run from a debug probe
+//! (`xtract sample`), which isn't tied to the target's clock. On that
+//! STM32F411 at 1000 samples per second, the probe saw 4.6% of the time in
+//! the sampler, frame encoding and UART interrupt, while the UART stream
+//! itself showed almost none of it.
+//!
 //! The overhead is one short interrupt per sample, plus encoding one frame
 //! every [`protocol::SAMPLES_PER_FRAME`] samples, plus one interrupt per byte
 //! sent (about 5 bytes per sample). When the UART can't keep up, whole frames

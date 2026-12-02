@@ -48,6 +48,8 @@ xtract serial --port /dev/ttyACM0 --elf firmware.elf --duration 10
 ## Notes
 
 - **Priorities.** The sampler only sees code it can interrupt. Handlers at the same or a higher priority than its timer never appear in the profile.
+- **Overhead.** The stream under-reports the sampler's own cost, because the UART interrupts it triggers run in step with it. On an STM32F411 at 16 MHz, sampling at 1 kHz over 115200 baud cost 4.6% of the CPU, as measured by `xtract sample` through a debug probe at the same time. The stream showed almost none of it.
+- **Debugger.** A debug probe can stay attached while the UART streams. While the core is halted, no samples are taken, and halted time doesn't appear in the sample timeline.
 - **Period.** Choose a sampling period that shares no factors with periodic interrupts, so the two don't alias. For example, use one cycle more than a multiple of the SysTick period.
 - **Bandwidth.** At 115200 baud the link carries about 2,000 samples per second. When it can't keep up, whole frames are dropped and the host reports the gap. Sampling never blocks.
 - **Other UARTs.** Call `xtract_target::tx_pop` from your transmit interrupt, and pass a `kick` function that enables that interrupt.
