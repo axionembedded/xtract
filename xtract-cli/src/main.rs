@@ -80,6 +80,28 @@ enum Command {
     /// Capture ETM instruction trace over SWO (with the TPIU formatter, so
     /// ITM data comes along) and summarize it.
     Etm(EtmArgs),
+    /// Profile a target without a debug probe, from the PC samples its
+    /// firmware streams over a UART with the xtract-target crate.
+    Serial {
+        /// Serial port, e.g. /dev/ttyACM0 or /dev/serial/by-id/... (a Nucleo's
+        /// ST-LINK virtual COM port works).
+        #[arg(long, required_unless_present = "input")]
+        port: Option<String>,
+        /// Baud rate the firmware sends at.
+        #[arg(long, default_value_t = 115_200)]
+        baud: u32,
+        /// How long to capture, in seconds.
+        #[arg(long, default_value_t = 5.0)]
+        duration: f64,
+        /// Save the raw bytes, for decoding later with --input.
+        #[arg(long)]
+        save_raw: Option<PathBuf>,
+        /// Decode a saved capture instead of reading a port.
+        #[arg(long, conflicts_with_all = ["port", "save_raw"])]
+        input: Option<PathBuf>,
+        #[command(flatten)]
+        output: ProfileOutput,
+    },
 }
 
 #[derive(Args)]
@@ -313,7 +335,113 @@ fn main() -> Result<()> {
             swo(&target, settings, duration, sync_wait, files, &output)
         }
         Command::Etm(args) => etm(&args),
+        Command::Serial {
+            port,
+            baud,
+            duration,
+            save_raw,
+            input,
+            output,
+        } => {
+            let raw = match (input, port) {
+                (Some(path), _) => {
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+                }
+                (None, Some(port)) => {
+                    capture_serial(&port, baud, Duration::from_secs_f64(duration))?
+                }
+                (None, None) => unreachable!("clap requires --port or --input"),
+            };
+            if let Some(path) = save_raw {
+                std::fs::write(&path, &raw)?;
+                eprintln!("Wrote {}", path.display());
+            }
+            serial(&raw, &output)
+        }
     }
+}
+
+fn capture_serial(port: &str, baud: u32, duration: Duration) -> Result<Vec<u8>> {
+    let mut serial = serialport::new(port, baud)
+        .timeout(Duration::from_millis(100))
+        .open()
+        .with_context(|| format!("opening {port}"))?;
+    // Drop data from before the port was opened: the OS buffer, and what a
+    // USB-serial bridge (such as the ST-LINK) held while nobody was reading,
+    // which arrives in a burst right after opening. Otherwise the capture
+    // starts with stale samples, followed by a gap that looks like drops.
+    serial.clear(serialport::ClearBuffer::Input)?;
+    let mut buf = [0u8; 4096];
+    let read = |serial: &mut Box<dyn serialport::SerialPort>, buf: &mut [u8]| match serial.read(buf)
+    {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(0),
+        Err(e) => Err(e).with_context(|| format!("reading {port}")),
+    };
+    let warmup = std::time::Instant::now();
+    while warmup.elapsed() < Duration::from_millis(250) {
+        read(&mut serial, &mut buf)?;
+    }
+    eprintln!(
+        "Reading {port} at {baud} baud for {:.1} s...",
+        duration.as_secs_f64()
+    );
+    let start = std::time::Instant::now();
+    let mut raw = Vec::new();
+    while start.elapsed() < duration {
+        let n = read(&mut serial, &mut buf)?;
+        raw.extend_from_slice(&buf[..n]);
+    }
+    Ok(raw)
+}
+
+fn serial(raw: &[u8], output: &ProfileOutput) -> Result<()> {
+    use xtract::serial::{Decoder, SampleCapture};
+    let symbols = output.symbols()?;
+    let mut decoder = Decoder::new();
+    let mut records = Vec::new();
+    decoder.feed(raw, &mut records);
+    let stats = decoder.stats();
+    let Some(capture) = SampleCapture::from_records(&records) else {
+        anyhow::bail!(
+            "no xtract-target header in {} bytes ({} frames, {} bad); check --baud \
+             and that the firmware runs xtract-target (it sends a header about once \
+             a second)",
+            raw.len(),
+            stats.frames,
+            stats.bad_frames
+        );
+    };
+    let h = &capture.header;
+    eprintln!(
+        "Target: CPUID {:#010x}, {} Hz core clock, sampling every {} cycles ({:.1} Hz)",
+        h.cpuid,
+        h.clock_hz,
+        h.sample_period,
+        capture.sample_hz()
+    );
+    let total = capture.samples.len() as u64 + capture.dropped;
+    eprintln!(
+        "{} samples over {:.2} s of target time; {} dropped ({:.1}%), {} bad frames, \
+         {} target restarts\n",
+        capture.samples.len(),
+        capture.span().as_secs_f64(),
+        capture.dropped,
+        100.0 * capture.dropped as f64 / total.max(1) as f64,
+        stats.bad_frames,
+        capture.restarts
+    );
+    output.report(&capture.samples, symbols.as_ref())?;
+    if let Some(path) = &output.perfetto {
+        let mut perfetto = Perfetto::new(&output.trace_name());
+        perfetto.add_pc_samples(
+            &capture.samples,
+            symbols.as_ref(),
+            "PC samples (target timer)",
+        );
+        write_perfetto(path, &perfetto)?;
+    }
+    Ok(())
 }
 
 fn list() -> Result<()> {

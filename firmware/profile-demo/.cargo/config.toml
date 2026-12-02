@@ -3,7 +3,11 @@ rustflags = ["-C", "link-arg=-Tlink.x"]
 
 # One target directory per board, since F411RE and H753ZI share a target triple.
 # ELF: target/<board>/<triple>/release/profile-demo
+# The -uart aliases stream PC samples over the ST-LINK virtual COM port.
 [alias]
 f411re = "build --release --features f411re --target thumbv7em-none-eabihf --target-dir target/f411re"
 l031k6 = "build --release --features l031k6 --target thumbv6m-none-eabi --target-dir target/l031k6"
 h753zi = "build --release --features h753zi --target thumbv7em-none-eabihf --target-dir target/h753zi"
+f411re-uart = "build --release --features f411re,uart --target thumbv7em-none-eabihf --target-dir target/f411re-uart"
+l031k6-uart = "build --release --features l031k6,uart --target thumbv6m-none-eabi --target-dir target/l031k6-uart"
+h753zi-uart = "build --release --features h753zi,uart --target thumbv7em-none-eabihf --target-dir target/h753zi-uart"

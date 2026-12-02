@@ -9,6 +9,8 @@
 //! - [`etm`], [`etm4`], [`etb`]: ETMv3/ETMv4 and ETB register maps and ETM programming.
 //! - [`discover`]: capability discovery, i.e. which capture paths a target supports.
 //! - [`sampler`]: statistical PC sampling through `DWT_PCSR`.
+//! - [`serial`]: PC samples streamed over a UART by firmware using the
+//!   `xtract-target` crate, for targets without a debug probe attached.
 //! - [`itm`]: ITM/DWT packet decoding for SWO captures; [`swv`] summarizes them.
 //! - [`tpiu`]: TPIU formatter frames, which carry ETM and ITM on one port.
 //! - [`etmv3`]: ETMv3 packet decoding; [`etm_stats`] summarizes a capture.
@@ -36,6 +38,7 @@ pub mod memory;
 pub mod probe;
 pub mod profile;
 pub mod sampler;
+pub mod serial;
 pub mod swv;
 pub mod symbols;
 pub mod tmc;

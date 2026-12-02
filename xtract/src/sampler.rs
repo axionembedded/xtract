@@ -16,7 +16,8 @@ pub const PCSR_NOT_SAMPLED: u32 = 0xFFFF_FFFF;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct PcSample {
     pub pc: u32,
-    /// Host time since sampling started, when the read completed.
+    /// Time since sampling started. For `DWT_PCSR` polling it is host time
+    /// when the read completed; for [`crate::serial`] it is target time.
     pub at: Duration,
 }
 

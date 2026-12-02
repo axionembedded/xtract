@@ -1,0 +1,13 @@
+[package]
+name = "xtract-target"
+description = "Target-side companion to xtract: stream PC samples from a Cortex-M over a UART, without a debug probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["embedded", "no-std", "development-tools::profiling"]
+readme = "README.md"
+
+[dependencies]
