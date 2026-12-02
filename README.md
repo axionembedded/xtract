@@ -2,7 +2,7 @@
 
 A free, open-source tool and Rust library for extracting execution data from Arm Cortex-M targets so it can be visualized on the host after the code has run.
 
-xtract talks to the target through a debug probe (via [probe-rs](https://probe.rs)). It doesn't need any code on the target. Without a probe, firmware that uses the small `xtract-target` crate can stream PC samples over a UART instead.
+xtract talks to the target through a debug probe (via [probe-rs](https://probe.rs)). It doesn't need any code on the target. Without a probe, firmware that uses the small `xtract-target` crate can stream PC samples and timestamped events over a UART instead.
 
 ## What works today
 
@@ -12,7 +12,7 @@ xtract talks to the target through a debug probe (via [probe-rs](https://probe.r
 | Trace capability discovery | Working | Any SWD probe |
 | ITM/DWT over SWO | Working | Probe with SWO capture (ST-LINK/V2-1 and later); ARMv7-M or later |
 | ETM instruction trace (ETMv3, ETMv4) | Decoders working; capture depends on the chip | An on-chip trace buffer (e.g. STM32H7), or a parallel trace probe and trace pins |
-| PC sampling over a UART (no probe) | Working | `xtract-target` in the firmware, a timer and a UART; any Cortex-M |
+| PC sampling and timestamped events over a UART (no probe) | Working | `xtract-target` in the firmware, a timer and a UART; any Cortex-M |
 
 Tested on NUCLEO-F411RE (Cortex-M4) and NUCLEO-L031K6 (Cortex-M0+) through their on-board ST-LINK/V2-1.
 
@@ -112,41 +112,69 @@ Both decoders were checked against Arm's OpenCSD test snapshots:
 
 ### Without a debug probe
 
-`xtract serial` profiles a target that has no debug session, from PC samples the firmware sends over a UART. The firmware uses the `xtract-target` crate (`no_std`, ARMv6-M and later):
+`xtract serial` profiles and times a target that has no debug session, from data the firmware sends over a UART. The firmware uses the `xtract-target` crate (`no_std`, ARMv6-M and later):
 
-- A timer interrupt records the PC it interrupted. `xtract_target::pc_sampler!` defines the handler.
-- The samples are batched into checksummed frames and queued in a 512-byte buffer, which the UART's transmit interrupt drains. `xtract_target::stm32::Usart` drives STM32 USARTs.
-- Sampling never blocks. When the UART falls behind, whole frames are dropped and xtract reports how many samples were lost.
-- The firmware sets up the clocks, pins and vectors. `firmware/profile-demo/src/uart.rs` is a complete example for three Nucleo boards.
+- **PC samples.** A timer interrupt records the PC it interrupted. `xtract_target::pc_sampler!` defines the handler.
+- **Events.**
+  - `xtract_target::event(id, value)` marks a point in time.
+  - `begin(id)`/`end(id)` (or `span(id, || ...)`) mark spans.
+  - Both are timestamped in core cycles, from `DWT_CYCCNT` on Cortex-M3 and up, or from a counter the firmware supplies on Cortex-M0/M0+.
+  - They can be sent from any context, including interrupt handlers.
+- **Transport.**
+  - Everything is encoded into checksummed frames and queued in a 512-byte buffer, which the UART's transmit interrupt drains. `xtract_target::stm32::Usart` drives STM32 USARTs.
+  - Nothing blocks. When the UART falls behind, whole frames are dropped and xtract reports how many samples and events were lost.
+- **Setup.** The firmware sets up the clocks, pins and vectors. `firmware/profile-demo/src/uart.rs` is a complete example for three Nucleo boards.
 
 ```sh
 cd firmware/profile-demo && cargo f411re-uart      # flash target/f411re-uart/.../profile-demo
 xtract serial --port /dev/serial/by-id/usb-STMicroelectronics_STM32_STLink_<serial>-if02 \
-    --elf target/f411re-uart/thumbv7em-none-eabihf/release/profile-demo --duration 10
+    --elf target/f411re-uart/thumbv7em-none-eabihf/release/profile-demo --duration 30 \
+    --event-name 0=work_heavy --event-name 1=work_medium --event-name 2=work_light \
+    --event-name 3=second --event-name 4=cal_10 --event-name 5=cal_20 --event-name 6=cal_30 \
+    --perfetto timeline.json --packets events.jsonl
 ```
 
 ```
-Target: CPUID 0x410fc241, 16000000 Hz core clock, sampling every 16001 cycles (999.9 Hz)
-19936 samples over 19.94 s of target time; 0 dropped (0.0%), 0 bad frames, 0 target restarts
+Target: CPUID 0x410fc241, 16000000 Hz core clock, sampling every 16001 cycles (999.9 Hz), cycle timestamps
+29.86 s of target time: 29856 samples (0 dropped, 0.0%), 5514 events (0 dropped), 0 bad frames
 
  samples       %  function
-    9950  49.91%  profile_demo::work_heavy
-    6639  33.30%  profile_demo::work_medium
-    3330  16.70%  profile_demo::work_light
-      13   0.07%  SysTick
+   14587  48.86%  profile_demo::work_heavy
+    9745  32.64%  profile_demo::work_medium
+    4893  16.39%  profile_demo::work_light
+  ... 7 more
+
+  id  event               count interval (cyc)        dur min     dur mean      dur max   mean (us)
+   0  work_heavy            457      1046240.5          62781      65817.7        68659     4113.61
+   1  work_medium           457      1046240.4          43442      44911.4        47520     2806.96
+   2  work_light            457      1046240.5          22567      23132.4        25353     1445.77
+   3  second                 30     16000000.0              -            -            -           -  last value 30000
+   4  cal_10                457      1046240.4           1271       1275.0         1500       79.69
+   5  cal_20                457      1046240.4           1369       1372.5         1598       85.78
+   6  cal_30                457      1046240.4           1468       1472.5         1697       92.03
 ```
 
+The event table reports per event ID:
+
+- the count;
+- the mean interval between occurrences;
+- span durations (min, mean and max) in core cycles;
+- the last value of instant events.
+
+Spans include any interrupts that land in them. The `cal_*` spans run with interrupts masked, so they take the same number of cycles every time; the occasional +227 cycles is a periodic header being queued.
+
 - On a Nucleo, the ST-LINK's virtual COM port carries the UART. The ST-LINK only acts as a USB serial adapter there; nothing attaches to the debug port. Any 3.3 V USB-UART adapter works too.
-- At 115200 baud the link carries about 2,000 samples per second (about 5 bytes per sample).
+- At 115200 baud the link carries about 1,900 samples per second (about 6 bytes per sample), or about 800 events per second (13 to 17 bytes each).
+- In Perfetto, PC samples and events share one timeline. Each event ID gets a track, with spans as slices and instant events as markers carrying their value. `--packets` writes every event with its cycle count and time as JSON lines.
 - The sampler only sees code it can interrupt, so give its timer the highest priority. Handlers at the same or a higher priority never appear in the profile.
-- Sample times are target time: the sample number times the sampling period. `--save-raw` and `--input` save and decode captures, and `--perfetto`, `--speedscope` and `--folded` work as with `sample`.
+- Times are target time in core cycles, from the timestamps (or, without them, the sample number times the sampling period). `--save-raw` and `--input` save and decode captures, and `--perfetto`, `--speedscope` and `--folded` work as with `sample`.
 
 ### Exports
 
 | Flag | Commands | Format | Open with |
 |---|---|---|---|
 | `--perfetto out.json` | `sample`, `serial`, `swo`, `etm` (ITM part) | Chrome trace-event JSON with tracks for exceptions (nested spans), the function each PC sample landed in, ITM port 0 text lines, other ITM port writes, and overflows | [ui.perfetto.dev](https://ui.perfetto.dev), `chrome://tracing` |
-| `--packets out.jsonl` | `swo`, `etm` | One JSON object per decoded packet: `{"stream", "ticks", "seconds", "packet": {"type", "data"}}` for ITM, `{"stream", "index", "packet"}` for ETM | `jq`, pandas, scripts |
+| `--packets out.jsonl` | `swo`, `etm`, `serial` | One JSON object per decoded packet: `{"stream", "ticks", "seconds", "packet": {"type", "data"}}` for ITM, `{"stream", "index", "packet"}` for ETM, `{"stream", "cycles", "seconds", "id", "name", "kind", "value"}` for `xtract-target` events | `jq`, pandas, scripts |
 | `--speedscope out.json` | `sample`, `serial`, `swo` | Time-ordered sampled profile | [speedscope.app](https://www.speedscope.app) |
 | `--folded out.txt` | `sample`, `serial`, `swo` | Folded stacks (`function count`) | flamegraph.pl, inferno, speedscope |
 | `--save-raw out.bin` | `serial`, `swo`, `etm` | The bytes as captured (UART stream, ITM stream, TPIU frames, or trace buffer contents) | xtract `--input`, OpenCSD, orbuculum |
@@ -183,7 +211,11 @@ cargo l031k6    # NUCLEO-L031K6 -> target/l031k6/thumbv6m-none-eabi/release/prof
 cargo h753zi    # NUCLEO-H753ZI -> target/h753zi/thumbv7em-none-eabihf/release/profile-demo
 ```
 
-Each alias has a `-uart` variant (`cargo f411re-uart` and so on, output under `target/<board>-uart/`) that also streams PC samples over the ST-LINK virtual COM port for `xtract serial`. It samples at 1 kHz (500 Hz on the L031) and leaves the ITM alone.
+Each alias has a `-uart` variant (`cargo f411re-uart` and so on, output under `target/<board>-uart/`) that also streams PC samples and events over the ST-LINK virtual COM port for `xtract serial`. It samples at 1 kHz (500 Hz on the L031) and leaves the ITM alone. The events have known answers:
+
+- **IDs 0–2:** spans around the three work functions, every 8th loop.
+- **ID 3:** an event from SysTick every 1000 ticks, so exactly `CPU_HZ` cycles apart.
+- **IDs 4–6:** calibration spans of 10, 20 and 30 loop iterations with interrupts masked, each a constant number of cycles.
 
 Flash the ELF with any tool, for example `probe-rs download --chip <chip> <elf>` or OpenOCD's `program <elf> verify reset exit`. Then pass the same ELF to xtract's `--elf`.
 

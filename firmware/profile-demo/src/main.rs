@@ -12,7 +12,21 @@
 //!   reset, and a stale setup with nothing draining SWO makes the writes block.
 //! - With the `uart` feature, samples its own PC about 1000 times a second
 //!   (500 on the L031) and streams the samples over the ST-LINK virtual COM
-//!   port for `xtract serial`. See `uart.rs`.
+//!   port for `xtract serial`, along with events (see `uart.rs`):
+//!   - Every 8th loop, spans 0, 1 and 2 around `work_heavy`, `work_medium`
+//!     and `work_light`. These include every interrupt that lands in them
+//!     (the sampler, SysTick, and UART bytes queued by earlier events), so
+//!     they come out near 3:2:1 but not exactly.
+//!   - Every 8th loop, calibration spans 4, 5 and 6 around 10, 20 and 30
+//!     iterations of the same loop with interrupts masked: each takes the
+//!     same number of cycles every time (on the L031, whose timestamp comes
+//!     from SysTick, within about 10), and the steps `5 - 4` and `6 - 5` are
+//!     each 10 iterations' worth, to within a few cycles. The longest masked stretch, including both events (about 1400
+//!     cycles on the M0+), stays under one SysTick period on every board,
+//!     because the L031's SysTick-based timestamp loses a tick if interrupts
+//!     stay masked longer.
+//!   - Event 3 from SysTick every 1000 ticks, with the tick count as its
+//!     value: exactly `CPU_HZ` cycles apart.
 
 #![no_std]
 #![no_main]
@@ -48,7 +62,7 @@ static TICKS: AtomicU32 = AtomicU32::new(0);
 /// get a different instruction count per iteration and the time split stops
 /// matching 3:2:1.
 #[inline(always)]
-fn busy(iterations: u32) {
+pub(crate) fn busy(iterations: u32) {
     let iterations = black_box(iterations);
     let mut acc = 0u32;
     for i in 0..iterations {
@@ -75,7 +89,10 @@ fn work_light() {
 #[exception]
 fn SysTick() {
     // Single writer, so load + store is enough (ARMv6-M has no atomic add).
-    TICKS.store(TICKS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    let ticks = TICKS.load(Ordering::Relaxed) + 1;
+    TICKS.store(ticks, Ordering::Relaxed);
+    #[cfg(feature = "uart")]
+    uart::on_tick(ticks);
 }
 
 /// Start SysTick at 1 kHz from the core clock.
@@ -168,9 +185,14 @@ fn main() -> ! {
     )]
     let mut last_report = 0u32;
     loop {
-        work_heavy();
-        work_medium();
-        work_light();
+        #[cfg(feature = "uart")]
+        uart::work_with_spans();
+        #[cfg(not(feature = "uart"))]
+        {
+            work_heavy();
+            work_medium();
+            work_light();
+        }
 
         #[cfg(all(any(feature = "f411re", feature = "h753zi"), not(feature = "uart")))]
         {

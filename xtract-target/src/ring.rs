@@ -1,8 +1,10 @@
 //! Single-producer, single-consumer byte ring for interrupt handlers.
 //!
 //! Uses only atomic loads and stores, which ARMv6-M has (it has no
-//! compare-and-swap). The producer (the sampling interrupt) and consumer
-//! (the UART interrupt) may preempt each other.
+//! compare-and-swap). Producers (the sampling interrupt and event calls from
+//! any context) take turns by pushing with interrupts disabled, so there is
+//! one producer at a time. The consumer (the UART interrupt) runs without a
+//! lock, and a producer may preempt it.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};

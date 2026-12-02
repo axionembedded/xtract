@@ -36,6 +36,12 @@ Nothing is released yet. Everything below is on `main`.
   `xtract sample`. Samples are timed by the target's sampling period, and
   samples the target dropped because the UART couldn't keep up are counted.
   profile-demo's `uart` builds (`cargo f411re-uart` and so on) use it.
+- Timestamped events over a UART: `xtract_target::event(id, value)` and
+  `begin`/`end`/`span` mark points in time and spans in core clock cycles
+  (`DWT_CYCCNT` on Cortex-M3 and up, or a firmware-supplied counter), from any
+  context. `xtract serial` prints per-ID counts, intervals and span durations,
+  puts events on the Perfetto timeline next to the PC samples, and writes them
+  as JSON lines with `--packets`. Event IDs are named with `--event-name`.
 
 ### Known limitations
 

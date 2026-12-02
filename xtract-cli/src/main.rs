@@ -80,8 +80,9 @@ enum Command {
     /// Capture ETM instruction trace over SWO (with the TPIU formatter, so
     /// ITM data comes along) and summarize it.
     Etm(EtmArgs),
-    /// Profile a target without a debug probe, from the PC samples its
-    /// firmware streams over a UART with the xtract-target crate.
+    /// Profile and time a target without a debug probe, from the PC samples
+    /// and events its firmware streams over a UART with the xtract-target
+    /// crate.
     Serial {
         /// Serial port, e.g. /dev/ttyACM0 or /dev/serial/by-id/... (a Nucleo's
         /// ST-LINK virtual COM port works).
@@ -99,6 +100,12 @@ enum Command {
         /// Decode a saved capture instead of reading a port.
         #[arg(long, conflicts_with_all = ["port", "save_raw"])]
         input: Option<PathBuf>,
+        /// Name an event ID in reports and exports, as ID=NAME (repeatable).
+        #[arg(long = "event-name", value_parser = parse_event_name)]
+        event_names: Vec<(u8, String)>,
+        /// Write every event, with its time, as JSON lines.
+        #[arg(long)]
+        packets: Option<PathBuf>,
         #[command(flatten)]
         output: ProfileOutput,
     },
@@ -341,6 +348,8 @@ fn main() -> Result<()> {
             duration,
             save_raw,
             input,
+            event_names,
+            packets,
             output,
         } => {
             let raw = match (input, port) {
@@ -356,7 +365,8 @@ fn main() -> Result<()> {
                 std::fs::write(&path, &raw)?;
                 eprintln!("Wrote {}", path.display());
             }
-            serial(&raw, &output)
+            let names: std::collections::BTreeMap<u8, String> = event_names.into_iter().collect();
+            serial(&raw, &names, packets.as_deref(), &output)
         }
     }
 }
@@ -395,14 +405,19 @@ fn capture_serial(port: &str, baud: u32, duration: Duration) -> Result<Vec<u8>> 
     Ok(raw)
 }
 
-fn serial(raw: &[u8], output: &ProfileOutput) -> Result<()> {
-    use xtract::serial::{Decoder, SampleCapture};
+fn serial(
+    raw: &[u8],
+    names: &std::collections::BTreeMap<u8, String>,
+    packets_file: Option<&std::path::Path>,
+    output: &ProfileOutput,
+) -> Result<()> {
+    use xtract::serial::{Decoder, EventRecord, SerialCapture};
     let symbols = output.symbols()?;
     let mut decoder = Decoder::new();
     let mut records = Vec::new();
     decoder.feed(raw, &mut records);
     let stats = decoder.stats();
-    let Some(capture) = SampleCapture::from_records(&records) else {
+    let Some(capture) = SerialCapture::from_records(&records) else {
         anyhow::bail!(
             "no xtract-target header in {} bytes ({} frames, {} bad); check --baud \
              and that the firmware runs xtract-target (it sends a header about once \
@@ -412,26 +427,58 @@ fn serial(raw: &[u8], output: &ProfileOutput) -> Result<()> {
             stats.bad_frames
         );
     };
+    let name = |id: u8| {
+        names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| format!("event {id}"))
+    };
     let h = &capture.header;
+    let sampling = if h.sample_period == 0 {
+        "no PC sampling".to_string()
+    } else {
+        format!(
+            "sampling every {} cycles ({:.1} Hz)",
+            h.sample_period,
+            capture.sample_hz()
+        )
+    };
     eprintln!(
-        "Target: CPUID {:#010x}, {} Hz core clock, sampling every {} cycles ({:.1} Hz)",
+        "Target: CPUID {:#010x}, {} Hz core clock, {sampling}, {}",
         h.cpuid,
         h.clock_hz,
-        h.sample_period,
-        capture.sample_hz()
+        if h.has_timestamps() {
+            "cycle timestamps"
+        } else {
+            "no timestamps (events unavailable)"
+        }
     );
-    let total = capture.samples.len() as u64 + capture.dropped;
+    let total = capture.samples.len() as u64 + capture.dropped_samples;
     eprintln!(
-        "{} samples over {:.2} s of target time; {} dropped ({:.1}%), {} bad frames, \
-         {} target restarts\n",
-        capture.samples.len(),
+        "{:.2} s of target time: {} samples ({} dropped, {:.1}%), {} events ({} dropped), \
+         {} bad frames\n",
         capture.span().as_secs_f64(),
-        capture.dropped,
-        100.0 * capture.dropped as f64 / total.max(1) as f64,
+        capture.samples.len(),
+        capture.dropped_samples,
+        100.0 * capture.dropped_samples as f64 / total.max(1) as f64,
+        capture.events.len(),
+        capture.dropped_events,
         stats.bad_frames,
-        capture.restarts
     );
-    output.report(&capture.samples, symbols.as_ref())?;
+    if capture.restarted {
+        eprintln!("warning: the target restarted during the capture; decoded up to the restart\n");
+    }
+
+    if !capture.samples.is_empty() {
+        output.report(&capture.samples, symbols.as_ref())?;
+    }
+    if !capture.events.is_empty() {
+        print_events(
+            &xtract::serial::summarize_events(&capture.events),
+            &name,
+            h.clock_hz,
+        );
+    }
     if let Some(path) = &output.perfetto {
         let mut perfetto = Perfetto::new(&output.trace_name());
         perfetto.add_pc_samples(
@@ -439,9 +486,72 @@ fn serial(raw: &[u8], output: &ProfileOutput) -> Result<()> {
             symbols.as_ref(),
             "PC samples (target timer)",
         );
+        perfetto.add_events(&capture.events, name);
         write_perfetto(path, &perfetto)?;
     }
+    if let Some(path) = packets_file {
+        write_packets(
+            path,
+            capture
+                .events
+                .iter()
+                .map(|e| EventRecord::new(e, name(e.id))),
+        )?;
+    }
     Ok(())
+}
+
+fn print_events(
+    summary: &[xtract::serial::EventSummary],
+    name: &dyn Fn(u8) -> String,
+    clock_hz: u32,
+) {
+    let us = |cycles: f64| cycles * 1e6 / f64::from(clock_hz.max(1));
+    println!(
+        "\n{:>4}  {:<16} {:>8} {:>14}   {:>12} {:>12} {:>12}  {:>10}",
+        "id", "event", "count", "interval (cyc)", "dur min", "dur mean", "dur max", "mean (us)"
+    );
+    for s in summary {
+        let interval = s.interval.map_or("-".into(), |i| format!("{:.1}", i.mean));
+        let (min, mean, max, mean_us) = match s.duration {
+            Some(d) => (
+                d.min.to_string(),
+                format!("{:.1}", d.mean),
+                d.max.to_string(),
+                format!("{:.2}", us(d.mean)),
+            ),
+            None => ("-".into(), "-".into(), "-".into(), "-".into()),
+        };
+        let mut extra = String::new();
+        if let Some(v) = s.last_value {
+            extra += &format!("  last value {v}");
+        }
+        if s.unmatched > 0 {
+            extra += &format!("  {} unmatched", s.unmatched);
+        }
+        println!(
+            "{:>4}  {:<16} {:>8} {:>14}   {:>12} {:>12} {:>12}  {:>10}{extra}",
+            s.id,
+            name(s.id),
+            s.instants + s.spans,
+            interval,
+            min,
+            mean,
+            max,
+            mean_us
+        );
+    }
+}
+
+fn parse_event_name(s: &str) -> Result<(u8, String), String> {
+    let (id, name) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected ID=NAME, got {s:?}"))?;
+    let id = id
+        .trim()
+        .parse()
+        .map_err(|e| format!("bad event ID {id:?}: {e}"))?;
+    Ok((id, name.to_string()))
 }
 
 fn list() -> Result<()> {

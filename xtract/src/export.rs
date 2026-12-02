@@ -12,6 +12,7 @@
 use crate::itm::{ExceptionAction, Packet, Timed};
 use crate::profile;
 use crate::sampler::PcSample;
+use crate::serial::{EventKind, TimedEvent};
 use crate::swv::exception_name;
 use crate::symbols::SymbolTable;
 use serde::Serialize;
@@ -79,6 +80,7 @@ const TID_EXCEPTIONS: u32 = 1;
 const TID_PC_SAMPLES: u32 = 2;
 const TID_ITM_TEXT: u32 = 3;
 const TID_ITM_PORT_BASE: u32 = 100;
+const TID_EVENT_BASE: u32 = 1000;
 
 /// Builder for a Chrome trace-event JSON file (Perfetto's legacy JSON format).
 ///
@@ -155,6 +157,43 @@ impl Perfetto {
                 json!({ "samples": count, "first_pc": format!("{:#010x}", samples[start].pc) }),
             );
             start = i;
+        }
+    }
+
+    /// Add `xtract-target` events, one track per event ID: spans (a begin
+    /// and the next end with the same ID) as slices, instants as markers
+    /// with their value. `name` names each ID. Times must be from the same
+    /// origin as any PC samples added.
+    pub fn add_events(&mut self, events: &[TimedEvent], name: impl Fn(u8) -> String) {
+        let mut open: BTreeMap<u8, &TimedEvent> = BTreeMap::new();
+        for e in events {
+            let tid = TID_EVENT_BASE + u32::from(e.id);
+            let label = name(e.id);
+            self.track(tid, &label);
+            let us = |e: &TimedEvent| e.at.as_secs_f64() * 1e6;
+            match e.kind {
+                EventKind::Instant => self.instant(
+                    tid,
+                    &label,
+                    us(e),
+                    false,
+                    json!({ "value": e.value, "cycles": e.cycles }),
+                ),
+                EventKind::Begin => {
+                    open.insert(e.id, e);
+                }
+                EventKind::End => {
+                    if let Some(begin) = open.remove(&e.id) {
+                        self.span(
+                            tid,
+                            &label,
+                            us(begin),
+                            us(e) - us(begin),
+                            json!({ "cycles": e.cycles - begin.cycles }),
+                        );
+                    }
+                }
+            }
         }
     }
 

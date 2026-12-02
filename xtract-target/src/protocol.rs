@@ -6,19 +6,29 @@
 //!
 //! | Bytes | Field |
 //! |---|---|
-//! | 1 | kind ([`KIND_HEADER`], [`KIND_PC_SAMPLES`]) |
+//! | 1 | kind ([`KIND_HEADER`], [`KIND_PC_SAMPLES`], [`KIND_EVENT`]) |
 //! | n | payload, little-endian |
 //! | 2 | Fletcher-16 of kind and payload, little-endian |
 //!
 //! Payloads:
 //!
-//! - [`KIND_HEADER`]: [`Header`], 20 bytes. Sent before the first samples and
-//!   then periodically, so a host that connects late can still decode.
-//! - [`KIND_PC_SAMPLES`]: a `u32` sequence number followed by one or more
-//!   `u32` PCs. The sequence number counts sampling interrupts since the
-//!   sampler started, so sample `i` of a frame was taken at interrupt
-//!   `seq + i`, and a gap in sequence numbers is samples the target dropped
-//!   because the link could not keep up.
+//! - [`KIND_HEADER`]: [`Header`], 20 bytes. Sent before the first other
+//!   frame and then periodically, so a host that connects late can still
+//!   decode.
+//! - [`KIND_PC_SAMPLES`]: a `u32` sequence number, a `u32` timestamp, then
+//!   one or more `u32` PCs. The sequence number counts sampling interrupts
+//!   since the sampler started, so sample `i` of a frame was taken at
+//!   interrupt `seq + i`, and a gap in sequence numbers is samples the
+//!   target dropped because the link could not keep up. The timestamp is
+//!   when the first sample was taken.
+//! - [`KIND_EVENT`]: a `u16` sequence number (counting events, so gaps are
+//!   dropped events), a `u32` timestamp, a `u8` event ID, a `u8`
+//!   [`EventKind`], and for [`EventKind::Instant`] a `u32` value.
+//!
+//! Timestamps are core clock cycles from a free-running 32-bit counter (on
+//! ARMv7-M and later, usually `DWT_CYCCNT`), so they wrap; receivers unwrap
+//! them assuming frames arrive less than 2^31 cycles apart. They are valid
+//! only when the header has [`FLAG_TIMESTAMPS`].
 //!
 //! Receivers ignore frames with an unknown kind.
 //!
@@ -28,13 +38,17 @@
 pub const KIND_HEADER: u8 = 0x01;
 /// Frame kind: PC samples.
 pub const KIND_PC_SAMPLES: u8 = 0x02;
+/// Frame kind: an event.
+pub const KIND_EVENT: u8 = 0x03;
 
 /// First bytes of a header payload.
 pub const MAGIC: [u8; 4] = *b"XTRC";
 /// Protocol version this module encodes and decodes.
-pub const VERSION: u8 = 1;
-/// [`Header::method`]: PC samples from a periodic interrupt.
+pub const VERSION: u8 = 2;
+/// [`Header::method`]: PC samples from a periodic interrupt, and events.
 pub const METHOD_PC_SAMPLING: u8 = 1;
+/// [`Header::flags`]: frames carry valid timestamps.
+pub const FLAG_TIMESTAMPS: u8 = 1 << 0;
 
 /// Samples per [`KIND_PC_SAMPLES`] frame sent by the target.
 pub const SAMPLES_PER_FRAME: usize = 8;
@@ -51,12 +65,44 @@ const HEADER_LEN: usize = 20;
 pub struct Header {
     /// What the stream carries; [`METHOD_PC_SAMPLING`].
     pub method: u8,
+    /// [`FLAG_TIMESTAMPS`] if timestamps are valid.
+    pub flags: u8,
     /// The core's CPUID register (`0xE000ED00`).
     pub cpuid: u32,
     /// Core clock in Hz.
     pub clock_hz: u32,
-    /// Core clock cycles between sampling interrupts.
+    /// Core clock cycles between sampling interrupts; 0 if the target
+    /// doesn't sample.
     pub sample_period: u32,
+}
+
+impl Header {
+    pub fn has_timestamps(&self) -> bool {
+        self.flags & FLAG_TIMESTAMPS != 0
+    }
+}
+
+/// What an event marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// A point in time, with a value.
+    Instant = 0,
+    /// The start of a span with this event ID.
+    Begin = 1,
+    /// The end of the most recent span with this event ID.
+    End = 2,
+}
+
+/// A decoded event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event {
+    /// Counts events (all IDs), wrapping at 2^16.
+    pub seq: u16,
+    pub timestamp: u32,
+    pub id: u8,
+    pub kind: EventKind,
+    /// The value of an [`EventKind::Instant`]; `None` for spans.
+    pub value: Option<u32>,
 }
 
 /// A decoded frame body.
@@ -66,8 +112,10 @@ pub enum Frame<'a> {
     /// `pcs` holds little-endian `u32` PCs; see [`Frame::pcs`].
     PcSamples {
         seq: u32,
+        timestamp: u32,
         pcs: &'a [u8],
     },
+    Event(Event),
     /// A kind this version doesn't know.
     Unknown {
         kind: u8,
@@ -204,7 +252,7 @@ pub fn encode_header(header: &Header, out: &mut [u8; MAX_WIRE]) -> usize {
         MAGIC[3],
         VERSION,
         header.method,
-        0,
+        header.flags,
         0,
     ];
     encode(
@@ -224,7 +272,7 @@ pub fn encode_header(header: &Header, out: &mut [u8; MAX_WIRE]) -> usize {
 /// # Panics
 ///
 /// If `pcs` has more than [`SAMPLES_PER_FRAME`] entries.
-pub fn encode_pc_samples(seq: u32, pcs: &[u32], out: &mut [u8; MAX_WIRE]) -> usize {
+pub fn encode_pc_samples(seq: u32, timestamp: u32, pcs: &[u32], out: &mut [u8; MAX_WIRE]) -> usize {
     assert!(pcs.len() <= SAMPLES_PER_FRAME);
     let mut bytes = [0u8; 4 * SAMPLES_PER_FRAME];
     for (chunk, pc) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(pcs) {
@@ -232,7 +280,30 @@ pub fn encode_pc_samples(seq: u32, pcs: &[u32], out: &mut [u8; MAX_WIRE]) -> usi
     }
     encode(
         KIND_PC_SAMPLES,
-        &[&seq.to_le_bytes(), &bytes[..4 * pcs.len()]],
+        &[
+            &seq.to_le_bytes(),
+            &timestamp.to_le_bytes(),
+            &bytes[..4 * pcs.len()],
+        ],
+        out,
+    )
+}
+
+/// Build an event frame for the wire. Returns its length. The value is sent
+/// only for [`EventKind::Instant`].
+pub fn encode_event(event: &Event, out: &mut [u8; MAX_WIRE]) -> usize {
+    let value = match (event.kind, event.value) {
+        (EventKind::Instant, value) => &value.unwrap_or(0).to_le_bytes()[..],
+        _ => &[],
+    };
+    encode(
+        KIND_EVENT,
+        &[
+            &event.seq.to_le_bytes(),
+            &event.timestamp.to_le_bytes(),
+            &[event.id, event.kind as u8],
+            value,
+        ],
         out,
     )
 }
@@ -264,19 +335,41 @@ pub fn decode(block: &mut [u8]) -> Result<Frame<'_>, FrameError> {
             }
             Ok(Frame::Header(Header {
                 method: payload[5],
+                flags: payload[6],
                 cpuid: word(8),
                 clock_hz: word(12),
                 sample_period: word(16),
             }))
         }
         KIND_PC_SAMPLES => {
-            if payload.len() < 8 || payload.len() % 4 != 0 {
+            if payload.len() < 12 || payload.len() % 4 != 0 {
                 return Err(FrameError::Malformed);
             }
             Ok(Frame::PcSamples {
                 seq: word(0),
-                pcs: &payload[4..],
+                timestamp: word(4),
+                pcs: &payload[8..],
             })
+        }
+        KIND_EVENT => {
+            let kind = match payload.get(7) {
+                Some(0) => EventKind::Instant,
+                Some(1) => EventKind::Begin,
+                Some(2) => EventKind::End,
+                _ => return Err(FrameError::Malformed),
+            };
+            let value = match (kind, payload.len()) {
+                (EventKind::Instant, 12) => Some(word(8)),
+                (EventKind::Begin | EventKind::End, 8) => None,
+                _ => return Err(FrameError::Malformed),
+            };
+            Ok(Frame::Event(Event {
+                seq: u16::from_le_bytes([payload[0], payload[1]]),
+                timestamp: u32::from_le_bytes(payload[2..6].try_into().unwrap()),
+                id: payload[6],
+                kind,
+                value,
+            }))
         }
         kind => Ok(Frame::Unknown { kind, payload }),
     }
@@ -343,6 +436,7 @@ mod tests {
     fn header_roundtrips() {
         let header = Header {
             method: METHOD_PC_SAMPLING,
+            flags: FLAG_TIMESTAMPS,
             cpuid: 0x410F_C241,
             clock_hz: 16_000_000,
             sample_period: 16_001,
@@ -367,16 +461,59 @@ mod tests {
             0x2000_0000,
         ];
         let mut wire = [0u8; MAX_WIRE];
-        let n = encode_pc_samples(7, &pcs, &mut wire);
+        let n = encode_pc_samples(7, 0xDEAD_BEEF, &pcs, &mut wire);
         let frame = decode(&mut wire[..n - 1]).unwrap();
-        assert!(matches!(frame, Frame::PcSamples { seq: 7, .. }));
+        assert!(matches!(
+            frame,
+            Frame::PcSamples {
+                seq: 7,
+                timestamp: 0xDEAD_BEEF,
+                ..
+            }
+        ));
         assert!(frame.pcs().eq(pcs));
+    }
+
+    #[test]
+    fn events_roundtrip() {
+        let mut wire = [0u8; MAX_WIRE];
+        for event in [
+            Event {
+                seq: 0xFFFF,
+                timestamp: 123,
+                id: 7,
+                kind: EventKind::Instant,
+                value: Some(0),
+            },
+            Event {
+                seq: 1,
+                timestamp: u32::MAX,
+                id: 0,
+                kind: EventKind::Begin,
+                value: None,
+            },
+            Event {
+                seq: 2,
+                timestamp: 5,
+                id: 255,
+                kind: EventKind::End,
+                value: None,
+            },
+        ] {
+            let n = encode_event(&event, &mut wire);
+            assert_eq!(decode(&mut wire[..n - 1]), Ok(Frame::Event(event)));
+        }
+        // A span event with a value, or an unknown kind, is malformed.
+        let n = encode(KIND_EVENT, &[&[0; 6], &[1, 1], &[0; 4]], &mut wire);
+        assert_eq!(decode(&mut wire[..n - 1]), Err(FrameError::Malformed));
+        let n = encode(KIND_EVENT, &[&[0; 6], &[1, 3]], &mut wire);
+        assert_eq!(decode(&mut wire[..n - 1]), Err(FrameError::Malformed));
     }
 
     #[test]
     fn rejects_corruption() {
         let mut wire = [0u8; MAX_WIRE];
-        let n = encode_pc_samples(1, &[0x0800_0000], &mut wire);
+        let n = encode_pc_samples(1, 2, &[0x0800_0000], &mut wire);
         for i in 0..n - 1 {
             for bit in 0..8 {
                 let mut copy = wire;
@@ -392,8 +529,8 @@ mod tests {
     #[test]
     fn rejects_other_versions_and_passes_unknown_kinds() {
         let mut wire = [0u8; MAX_WIRE];
-        let n = encode(KIND_HEADER, &[b"XTRC", &[2, 1, 0, 0], &[0; 12]], &mut wire);
-        assert_eq!(decode(&mut wire[..n - 1]), Err(FrameError::Version(2)));
+        let n = encode(KIND_HEADER, &[b"XTRC", &[1, 1, 0, 0], &[0; 12]], &mut wire);
+        assert_eq!(decode(&mut wire[..n - 1]), Err(FrameError::Version(1)));
         let n = encode(0x7F, &[&[1, 2, 3]], &mut wire);
         assert_eq!(
             decode(&mut wire[..n - 1]),
