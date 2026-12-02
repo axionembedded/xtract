@@ -554,8 +554,3 @@ mod tests {
         );
     }
 }
-
-pub fn planted_undocumented() -> u8 {
-    // SAFETY: planted to test forbid(unsafe_code).
-    unsafe { core::ptr::read_volatile(&0u8) }
-}
